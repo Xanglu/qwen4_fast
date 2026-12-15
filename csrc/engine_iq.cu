@@ -351,6 +351,23 @@ struct DFlashLayerIQ {
 
 // (GGUF parsing/validation for the external PLE table moved to csrc/ple_table_iq.hpp)
 
+static inline bool cuda_host_alloc_mapped_retry(void** out, size_t bytes) {
+    cudaError_t last = cudaSuccess;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        last = cudaHostAlloc(out, bytes, cudaHostAllocMapped);
+        if (last == cudaSuccess) return true;
+        cudaGetLastError();
+        if (attempt == 0) {
+            fprintf(stderr, "[qwen4_fast_iq] cudaHostAlloc(%.2f GiB) failed: %s; retrying...\n",
+                    (double)bytes / 1073741824.0, cudaGetErrorString(last));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    }
+    fprintf(stderr, "[qwen4_fast_iq] cudaHostAlloc(%.2f GiB) failed after retries: %s\n",
+            (double)bytes / 1073741824.0, cudaGetErrorString(last));
+    return false;
+}
+
 static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
 #if defined(__linux__)
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -386,7 +403,7 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
         munmap(p, bytes);
     }
 #endif
-    return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
+    return cuda_host_alloc_mapped_retry(reinterpret_cast<void**>(out_host), bytes);
 }
 
 // ============================================================================
@@ -496,6 +513,9 @@ struct Qwen4IQEngine {
     cudaEvent_t ple_stage_ev = nullptr;
     int64_t     h_ple_prev_cpu[2] = {PLE_EOS_ID, PLE_EOS_ID};  // replica of d_ple_prev for staging
     bool ple_debug = false;
+    bool profile_decode = false;
+    double ple_stage_total_ms = 0;
+    uint64_t ple_stage_calls = 0;
     PleReadStats ple_pf, ple_dec;
     double ple_prefetch_wait_ms = 0, ple_sync_io_ms = 0;
     int ple_prefetch_batches = 0;
@@ -1567,7 +1587,11 @@ struct Qwen4IQEngine {
             }
         }
         if (!hybrid_offload && uva_exp_bytes > 0) {
-            CUDA_CHECK(cudaHostAlloc(&h_exp_uva, uva_exp_bytes, cudaHostAllocMapped));
+            if (!cuda_host_alloc_mapped_retry(reinterpret_cast<void**>(&h_exp_uva), uva_exp_bytes)) {
+                fprintf(stderr, "ERROR: unable to allocate %.2f GiB of mapped host memory for cold experts\n",
+                        (double)uva_exp_bytes / 1073741824.0);
+                std::exit(1);
+            }
             void* dp = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_uva, 0));
             d_exp_uva_dev = reinterpret_cast<uint8_t*>(dp);
@@ -2256,7 +2280,7 @@ struct Qwen4IQEngine {
     // Stage PLE rows for the upcoming batch (direct mode only). Resolves rows on the CPU
     // (exact mirror of the RAM-mode GPU hash; h_ple_prev_cpu tracks d_ple_prev) and reads
     // them from the table via O_DIRECT into the pinned staging buffer the kernel reads.
-    void ple_stage_batch(const int64_t* ids, int B, const TreeSpecIQ* hts) {
+    void ple_stage_batch(const int64_t* ids, int B, const TreeSpecIQ* hts, int start_tok = 0) {
         if (!ple_direct_mode) return;
         if ((size_t)B * 16 > ple_stage_rows) {
             fprintf(stderr, "ERROR: PLE staging batch %d exceeds capacity %zu rows\n", B, ple_stage_rows);
@@ -2266,10 +2290,39 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaEventSynchronize(ple_stage_ev));
         ple_resolve_rows(ids, B, h_ple_prev_cpu, hts, h_ple_mult.data(), h_ple_offs.data(),
                          h_ple_vsz.data(), ple_row_scratch.data());
+        if (start_tok < 0) start_tok = 0;
+        if (start_tok >= B) return;
+        const size_t r0 = (size_t)start_tok * 16;
+        const size_t rn = (size_t)(B - start_tok) * 16;
         std::string err;
-        if (!ple_direct.read_rows(ple_row_scratch.data(), (size_t)B * 16, h_ple_stage, err)) {
+        const double _pst0 = profile_decode ? now_sec() : 0.0;
+        if (!ple_direct.read_rows(ple_row_scratch.data() + r0, rn,
+                                  h_ple_stage + r0 * ple_row_bytes, err)) {
             fprintf(stderr, "ERROR: PLE direct staging failed: %s\n", err.c_str());
             std::exit(1);
+        }
+        if (profile_decode) {
+            ple_stage_total_ms += (now_sec() - _pst0) * 1000.0;
+            ple_stage_calls++;
+        }
+    }
+    // Pre-stage the PLE rows of the draft anchor (token 0 of every draft block) while the
+    // GPU is running graph_df_draft. Token 0 is always the current anchor and its two
+    // PLE context tokens are already mirrored in h_ple_prev_cpu, so these 16 rows are
+    // known before the draft finishes; the remaining tokens are staged after the sync.
+    void ple_prestage_token0(int64_t anchor_tok) {
+        if (!ple_direct_mode) return;
+        ple_resolve_rows(&anchor_tok, 1, h_ple_prev_cpu, nullptr, h_ple_mult.data(),
+                         h_ple_offs.data(), h_ple_vsz.data(), ple_row_scratch.data());
+        std::string err;
+        const double _pst0 = profile_decode ? now_sec() : 0.0;
+        if (!ple_direct.read_rows(ple_row_scratch.data(), 16, h_ple_stage, err)) {
+            fprintf(stderr, "ERROR: PLE direct pre-staging failed: %s\n", err.c_str());
+            std::exit(1);
+        }
+        if (profile_decode) {
+            ple_stage_total_ms += (now_sec() - _pst0) * 1000.0;
+            ple_stage_calls++;
         }
     }
     void ple_stage_done() {
@@ -3604,6 +3657,10 @@ struct Qwen4IQEngine {
         }
 
         double td0 = now_sec();
+        double prof_total_ms = 0, prof_draft_ms = 0, prof_ple_ms = 0, prof_verify_ms = 0, prof_adapt_ms = 0;
+        int prof_steps = 0, prof_lookup_steps = 0;
+        uint64_t prof_ple_calls = 0;
+        const uint64_t ple_calls_start = ple_stage_calls;
         PoolGuard _pg(cpu_pool, hybrid_offload);
         int steps = 0, total_acc = 0;
         int pl_win = 8; // AIMD adaptive lookup window (8 -> 16 -> 32 -> 64 -> 128 on full accept!)
@@ -3620,6 +3677,9 @@ struct Qwen4IQEngine {
 #if defined(SIGUSR1)
             if (q4_cancel_pending()) break;  // client disconnected mid-stream: free the GPU now
 #endif
+            const double _t_step0 = profile_decode ? now_sec() : 0.0;
+            const double _ple_mark = ple_stage_total_ms;
+            double _draft_ms = 0, _verify_ms = 0, _adapt_ms = 0;
             int T = 8;
             bool got_lookup = false;
             SuffixHintIQ suf_hint{};
@@ -3678,6 +3738,7 @@ struct Qwen4IQEngine {
 
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &cur_pos, sizeof(int), cudaMemcpyHostToDevice, stream));
             bool sparse = (cur_pos + T > 2051);
+            const double _tb = profile_decode ? now_sec() : 0.0;
             if (got_lookup) {
                 if (adapt_dma_pending) {
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev_adapt_dma, 0));
@@ -3698,9 +3759,11 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaMemcpyAsync(d_df_ctx_len, &df_ctx_len, sizeof(int), cudaMemcpyHostToDevice, stream));
                 if (df_conf_thresh > 0.0f) {
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                    if (ple_direct_mode) ple_prestage_token0(anchor);
                     CUDA_CHECK(cudaMemcpyAsync(draft_blk, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_df_verify_len_pin, d_df_verify_len, sizeof(int), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (profile_decode) _draft_ms = (now_sec() - _tb) * 1000.0;
                     if (adapt_dma_pending) {
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev_adapt_dma, 0));
                         adapt_dma_pending = false;
@@ -3714,7 +3777,7 @@ struct Qwen4IQEngine {
                     else if (T == 5) gd = sp_df ? graph_t5_sparse : graph_t5_dense;
                     else if (T == 6) gd = sp_df ? graph_t6_sparse : graph_t6_dense;
                     else           { T = 8; gd = sp_df ? graph_t8_sparse : graph_t8_dense; }
-                    ple_stage_batch(draft_blk, T, nullptr);
+                    ple_stage_batch(draft_blk, T, nullptr, 1);
                     CUDA_CHECK(cudaGraphLaunch(gd, stream));
                     ple_stage_done();
                 } else if (tree_adapt) {
@@ -3722,10 +3785,12 @@ struct Qwen4IQEngine {
                         CUDA_CHECK(cudaMemcpyAsync(d_suf_hint, &suf_hint, sizeof(SuffixHintIQ), cudaMemcpyHostToDevice, stream));
                     }
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                    if (ple_direct_mode) ple_prestage_token0(anchor);
                     CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_df_verify_len_pin, d_df_verify_len, sizeof(int), cudaMemcpyDeviceToHost, stream));
                     CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (profile_decode) _draft_ms = (now_sec() - _tb) * 1000.0;
                     if (adapt_dma_pending) {
                         CUDA_CHECK(cudaStreamWaitEvent(stream, ev_adapt_dma, 0));
                         adapt_dma_pending = false;
@@ -3736,7 +3801,7 @@ struct Qwen4IQEngine {
                     if      (T == 4) gt = sp_df ? graph_t4_tree_sparse : graph_t4_tree_dense;
                     else if (T == 6) gt = sp_df ? graph_t6_tree_sparse : graph_t6_tree_dense;
                     else           { T = 8; gt = sp_df ? graph_t8_tree_sparse : graph_t8_tree_dense; }
-                    ple_stage_batch(h_df_block_pin, T, h_tree_pin);
+                    ple_stage_batch(h_df_block_pin, T, h_tree_pin, 1);
                     CUDA_CHECK(cudaGraphLaunch(gt, stream));
                     ple_stage_done();
                 } else if (ple_direct_mode) {
@@ -3752,6 +3817,7 @@ struct Qwen4IQEngine {
                         CUDA_CHECK(cudaMemcpyAsync(d_suf_hint, &suf_hint, sizeof(SuffixHintIQ), cudaMemcpyHostToDevice, stream));
                     }
                     CUDA_CHECK(cudaGraphLaunch(graph_df_draft, stream));
+                    if (ple_direct_mode) ple_prestage_token0(anchor);
                     // Match the fused graph's device-side input for fixed-width verify.
                     CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
                     CUDA_CHECK(cudaMemcpyAsync(h_df_block_pin, d_df_block, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
@@ -3759,13 +3825,14 @@ struct Qwen4IQEngine {
                         CUDA_CHECK(cudaMemcpyAsync(h_tree_pin, d_tree_spec, sizeof(TreeSpecIQ), cudaMemcpyDeviceToHost, stream));
                     }
                     CUDA_CHECK(cudaStreamSynchronize(stream));
+                    if (profile_decode) _draft_ms = (now_sec() - _tb) * 1000.0;
                     memcpy(draft_blk, h_df_block_pin, 8 * sizeof(int64_t));
                     bool sp8 = (cur_pos + 8 > 2051);
                     if (tree_active && h_tree_pin->is_linear == 0) {
-                        ple_stage_batch(draft_blk, 8, h_tree_pin);
+                        ple_stage_batch(draft_blk, 8, h_tree_pin, 1);
                         CUDA_CHECK(cudaGraphLaunch(sp8 ? graph_t8_tree_sparse : graph_t8_tree_dense, stream));
                     } else {
-                        ple_stage_batch(draft_blk, 8, nullptr);
+                        ple_stage_batch(draft_blk, 8, nullptr, 1);
                         CUDA_CHECK(cudaGraphLaunch(sp8 ? graph_t8_sparse : graph_t8_dense, stream));
                     }
                     ple_stage_done();
@@ -3786,6 +3853,7 @@ struct Qwen4IQEngine {
             } else {
                 break;
             }
+            const double _tv = profile_decode ? now_sec() : 0.0;
             if (use_sampling) {
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, (size_t)T * q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaMemcpyAsync(h_topk_i_pin, d_topk_i, (size_t)T * q4_sample::SAMPLE_TOPK * sizeof(int),   cudaMemcpyDeviceToHost, stream));
@@ -3793,6 +3861,7 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaMemcpyAsync(verify_ids, d_out_ids, (size_t)T * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (profile_decode) _verify_ms = (now_sec() - _tv) * 1000.0;
 
             if (!got_lookup && tree_active) {
                 memcpy(draft_blk, h_df_block_pin, 8 * sizeof(int64_t));
@@ -3886,7 +3955,9 @@ struct Qwen4IQEngine {
             steps++;
             total_acc += n_acc;
             if (hybrid_offload && ((steps <= 12 && (steps & 1) == 0) || (steps > 12 && (steps % 4 == 0)))) {
+                const double _ta = profile_decode ? now_sec() : 0.0;
                 maybe_adapt_vram_cache((steps <= 12) ? 128 : 64, (steps <= 12) ? 0.90f : 0.92f, false, true);
+                if (profile_decode) _adapt_ms = (now_sec() - _ta) * 1000.0;
             }
 
             bool stopped = false;
@@ -3913,6 +3984,15 @@ struct Qwen4IQEngine {
             }
             if (stopped) break;
             anchor = emitted[n_acc - 1];
+            if (profile_decode) {
+                prof_steps++;
+                if (got_lookup) prof_lookup_steps++;
+                prof_total_ms += (now_sec() - _t_step0) * 1000.0;
+                prof_draft_ms += _draft_ms;
+                prof_ple_ms += ple_stage_total_ms - _ple_mark;
+                prof_verify_ms += _verify_ms;
+                prof_adapt_ms += _adapt_ms;
+            }
         }
         if (adapt_dma_pending) {
             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -3920,6 +4000,15 @@ struct Qwen4IQEngine {
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         dec_sec = now_sec() - td0;
+        if (profile_decode && prof_steps > 0) {
+            const double n = (double)prof_steps;
+            const double other = prof_total_ms - prof_draft_ms - prof_ple_ms - prof_verify_ms - prof_adapt_ms;
+            fflush(stdout);
+            fprintf(stderr, "[PROF-DEC] steps=%d lookup=%d | per-step ms: total=%.2f draft_sync=%.2f ple_stage=%.2f verify_sync=%.2f adapt=%.2f other=%.2f | ple_calls=%llu\n",
+                    prof_steps, prof_lookup_steps, prof_total_ms / n, prof_draft_ms / n, prof_ple_ms / n,
+                    prof_verify_ms / n, prof_adapt_ms / n, other / n,
+                    (unsigned long long)(ple_stage_calls - ple_calls_start));
+        }
         avg_accept = (steps > 0) ? ((double)total_acc / steps) : 1.0;
         return out;
     }
@@ -4075,6 +4164,29 @@ static std::vector<int64_t> parse_i64_csv(const std::string& s) {
     return q4iq::parse_i64_csv_fast(s);
 }
 
+static unsigned long long host_available_ram_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) return (unsigned long long)st.ullAvailPhys;
+    return 0;
+#else
+    FILE* f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+        }
+        fclose(f);
+        if (kb) return kb * 1024ULL;
+    }
+    long pages = sysconf(_SC_AVPHYS_PAGES);
+    long page_sz = sysconf(_SC_PAGESIZE);
+    return (pages > 0 && page_sz > 0) ? (unsigned long long)pages * (unsigned long long)page_sz : 0;
+#endif
+}
+
 int main(int argc, char** argv) {
     std::string model_path   = "/root/models/qwen4_iq.q4iq";
     std::string ple_path     = "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
@@ -4083,7 +4195,7 @@ int main(int argc, char** argv) {
     std::string exp_prof     = "";
     std::string dump_prof    = "";
     std::string dump_logits  = "";
-    std::string ple_io       = "ram";
+    std::string ple_io       = "auto";
     bool ple_row_check_flag  = false;
     std::optional<size_t> ple_cache_rows_cli;
     std::optional<bool> ple_prefetch_cli;
@@ -4093,6 +4205,10 @@ int main(int argc, char** argv) {
     std::string ids_file     = "";
     std::string stop_str     = "248046,248044";
 #ifdef _WIN32
+    // Windows WDDM: keep 768 MiB. The desktop session's own VRAM use moves by
+    // 300+ MiB while browsers/compositors animate; 512 MiB fits more resident
+    // experts on an idle desktop but was measured to leave 0.01 GiB free (WDDM
+    // paging) once the desktop grew, so 512 is only an explicit opt-in tuning.
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 768, force_vram = 0, df_vocab = 98304;
 #else
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
@@ -4104,6 +4220,7 @@ int main(int argc, char** argv) {
     float tree_temp = 1.25f, tree_temp_sample = 1.60f, tree_decay = 0.95f, tree_stop_p = -1.0f;
     int tree_max_width = 4, suffix_ngram = 12;
     bool profile_step = false;
+    bool profile_decode = false;
     bool no_wy = false;
     bool embed_uva = false;
     bool serve_stdin = false;
@@ -4153,6 +4270,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump-expert-profile") dump_prof = next();
         else if (a == "--dump-logits")         dump_logits = next();
         else if (a == "--profile-step")    profile_step = true;
+        else if (a == "--profile-decode")  profile_decode = true;
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
@@ -4173,8 +4291,8 @@ int main(int argc, char** argv) {
             const auto end = value.data() + value.size();
             long long n = 0;
             const auto parsed = std::from_chars(value.data(), end, n);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || (n != 4096 && n != 8192)) {
-                fprintf(stderr, "ERROR: --pf-chunk expects 4096 or 8192\n");
+            if (parsed.ec != std::errc{} || parsed.ptr != end || n < 256 || n > 8192 || (n & (n - 1)) != 0) {
+                fprintf(stderr, "ERROR: --pf-chunk expects a power of two from 256 to 8192\n");
                 return 1;
             }
             pf_chunk_cli = (int)n;
@@ -4207,6 +4325,19 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (ple_io == "auto") {
+        // Host memory needed for the zero-copy RAM table path: 10.73 GiB PLE
+        // table + 11.28 GiB cold experts + 0.95 GiB embeddings + OS headroom.
+        // 32 GB Windows boxes cannot pin all of that; stage from NVMe instead.
+        const unsigned long long avail_ram = host_available_ram_bytes();
+        ple_io = (avail_ram >= (30ULL << 30)) ? "ram" : "direct";
+        fprintf(stderr, "[qwen4_fast_iq] PLE I/O auto: %.1f GiB host RAM available -> %s%s\n",
+                (double)avail_ram / 1073741824.0, ple_io.c_str(),
+                ple_io == "direct" ? " (NVMe/page-cache staging, 0 GiB pinned PLE RAM)" : " (zero-copy host RAM table)");
+    } else if (ple_io != "ram" && ple_io != "direct") {
+        fprintf(stderr, "ERROR: --ple-io must be auto|ram|direct (got '%s')\n", ple_io.c_str());
+        return 1;
+    }
     const bool direct = ple_io == "direct";
     const size_t ple_cache_rows = ple_cache_rows_cli.value_or(direct ? PLE_DIRECT_CACHE_DEFAULT : 0);
     const bool ple_prefetch = ple_prefetch_cli.value_or(direct);
@@ -4236,6 +4367,7 @@ int main(int argc, char** argv) {
         return eng.ple_row_check_gpu() ? 0 : 1;
     }
     eng.ple_debug = debug && direct;
+    eng.profile_decode = profile_decode;
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
 

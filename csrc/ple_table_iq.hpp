@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <functional>
 #include <unordered_map>
+#include <cstdlib>
 
 #include "model_format_iq.hpp"
 
@@ -628,6 +629,20 @@ struct PleDirect {
     const uint8_t* tbl_base   = nullptr;
     PleReadStats*  stats      = nullptr;
 
+    // Decode stages 128 scattered rows per verify step. When those pages are not in the
+    // Windows standby cache, a single thread serializes up to 128 page-ins; a small pool
+    // issues the faults concurrently (and still does plain cached copies when warm).
+    std::vector<std::thread> io_workers;
+    std::mutex               io_mu;
+    std::condition_variable  io_cv_work, io_cv_done;
+    const int64_t* io_rows = nullptr;
+    uint8_t*       io_dst  = nullptr;
+    size_t         io_n    = 0;
+    uint64_t       io_gen  = 0;
+    std::atomic<size_t> io_next{0}, io_done{0};
+    bool io_quit = false;
+    int  io_worker_count = 0;
+
     ~PleDirect() { close(); }
 
     bool open(const std::string& p, const PleGgufInfo& info, std::string& err) {
@@ -653,16 +668,75 @@ struct PleDirect {
         rows_total = info.rows;
         row_bytes  = info.row_bytes;
         tbl_base   = map_base + info.data_off;
+        if (const char* e = std::getenv("QWEN4_PLE_IO_THREADS")) {
+            io_worker_count = std::atoi(e);
+        } else {
+            unsigned hc = std::thread::hardware_concurrency();
+            io_worker_count = (int)std::min<unsigned>(16u, std::max<unsigned>(4u, hc));
+        }
+        if (io_worker_count < 0) io_worker_count = 0;
+        if (io_worker_count > 32) io_worker_count = 32;
+        io_quit = false;
+        io_workers.reserve((size_t)io_worker_count);
+        for (int t = 0; t < io_worker_count; ++t) {
+            io_workers.emplace_back([this]() { io_worker_loop(); });
+        }
         return true;
     }
 
     bool set_row_cache(size_t, std::string&) { return true; }
     size_t row_cache_rows() const { return 0; }
 
+    void stop_workers() {
+        if (io_workers.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(io_mu);
+            io_quit = true;
+            io_gen++;
+        }
+        io_cv_work.notify_all();
+        for (auto& th : io_workers) if (th.joinable()) th.join();
+        io_workers.clear();
+        io_worker_count = 0;
+    }
+
     void close() {
+        stop_workers();
         if (map_base) { UnmapViewOfFile(map_base); map_base = nullptr; tbl_base = nullptr; }
         if (h_map)    { CloseHandle(h_map); h_map = nullptr; }
         if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
+    }
+
+    void io_run_slice() {
+        const size_t rb = row_bytes;
+        const uint8_t* base = tbl_base;
+        const int64_t* rows = io_rows;
+        uint8_t* dst = io_dst;
+        const size_t n = io_n;
+        for (;;) {
+            size_t i = io_next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n) break;
+            memcpy(dst + i * rb, base + (size_t)rows[i] * rb, rb);
+        }
+    }
+
+    void io_worker_loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(io_mu);
+                io_cv_work.wait(lk, [&]() { return io_quit || io_gen != seen; });
+                if (io_quit) return;
+                seen = io_gen;
+            }
+            io_run_slice();
+            {
+                std::lock_guard<std::mutex> lk(io_mu);
+                io_done.fetch_add(1, std::memory_order_release);
+                if (io_done.load(std::memory_order_relaxed) == (size_t)io_worker_count)
+                    io_cv_done.notify_all();
+            }
+        }
     }
 
     bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool count_stats = true) {
@@ -673,11 +747,33 @@ struct PleDirect {
                 err = "PLE row out of bounds";
                 return false;
             }
-            memcpy(dst + i * row_bytes, tbl_base + (size_t)r * row_bytes, row_bytes);
         }
         if (count_stats && stats) {
             stats->rows += n;
             stats->bytes += n * row_bytes;
+        }
+        if (n == 0) return true;
+        if (io_worker_count == 0 || n < 16) {
+            for (size_t i = 0; i < n; ++i)
+                memcpy(dst + i * row_bytes, tbl_base + (size_t)rows[i] * row_bytes, row_bytes);
+            return true;
+        }
+        {
+            std::lock_guard<std::mutex> lk(io_mu);
+            io_rows = rows;
+            io_dst  = dst;
+            io_n    = n;
+            io_next.store(0, std::memory_order_relaxed);
+            io_done.store(0, std::memory_order_relaxed);
+            io_gen++;
+        }
+        io_cv_work.notify_all();
+        io_run_slice();
+        {
+            std::unique_lock<std::mutex> lk(io_mu);
+            io_cv_done.wait(lk, [&]() {
+                return io_done.load(std::memory_order_acquire) == (size_t)io_worker_count;
+            });
         }
         return true;
     }

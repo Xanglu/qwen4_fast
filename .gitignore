@@ -1,6 +1,8 @@
 *.q4b
 *.q4iq
 *.gguf
+build-win/
+*.exe
 *.safetensors
 *.bin
 !profiles/expert_profile_q4ep.bin
