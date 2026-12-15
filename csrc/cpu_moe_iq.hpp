@@ -336,6 +336,11 @@ struct HybridCpuMoEPool {
     std::atomic<bool>        stop_flag{false};
     std::atomic<bool>        active_flag{false};
     alignas(64) std::atomic<uint32_t> work_epoch{0};
+    // Dynamic per-layer work queues (block-granular phase 1, row-chunk phase 2) so
+    // threads stay balanced even when n_cold_experts is not a multiple of n_threads.
+    alignas(64) std::atomic<int> next_p1{0};
+    alignas(64) std::atomic<int> p1_arrived{0};
+    alignas(64) std::atomic<int> next_p2{0};
     PaddedAtomicU32          worker_done[MAX_THREADS];
     PaddedAtomicI32          exp_p1_done[MAX_COLD_PAIRS];
     int                      cur_n_ce = 0;
@@ -401,6 +406,9 @@ struct HybridCpuMoEPool {
         stop_flag.store(false, std::memory_order_relaxed);
         active_flag.store(false, std::memory_order_relaxed);
         work_epoch.store(0, std::memory_order_relaxed);
+        next_p1.store(0, std::memory_order_relaxed);
+        p1_arrived.store(0, std::memory_order_relaxed);
+        next_p2.store(0, std::memory_order_relaxed);
         for (int i = 0; i < MAX_THREADS; ++i) worker_done[i].v.store(0, std::memory_order_relaxed);
         for (int i = 0; i < MAX_COLD_PAIRS; ++i) exp_p1_done[i].v.store(0, std::memory_order_relaxed);
         last_gpu_seq = doorbell->gpu_seq;
@@ -1738,14 +1746,14 @@ struct HybridCpuMoEPool {
         const int nt   = n_threads;
         if (n_ce <= 0) return;
 
-        if (n_ce >= nt) {
-            // Fast whole-expert path: ZERO barrier, ZERO false sharing, stack-local inter_q8 in L1!
+        if (nt <= 1) {
+            // Single-thread path: keep the inter Q8 in L1 and walk all blocks/rows.
             alignas(64) block_q8_1 local_inter[8][16];
             float id_buf[8][16], is_buf[8][16];
             const block_q8_1* x_ptrs[8];
             const float* xd_ptrs[8];
             const float* xs_ptrs[8];
-            for (int ce = tid; ce < n_ce; ce += nt) {
+            for (int ce = 0; ce < n_ce; ++ce) {
                 const int start = slot->cold_off[ce];
                 const int cnt   = slot->cold_off[ce + 1] - start;
                 if (cnt <= 0) continue;
@@ -1764,38 +1772,37 @@ struct HybridCpuMoEPool {
                 }
                 run_phase2_range(ce, 0, 128, x_ptrs, xd_ptrs, xs_ptrs);
             }
-        } else {
-            // Sub-expert static team path (n_ce < n_threads): split nt threads cleanly across n_ce experts!
-            const int base_g = nt / n_ce;
-            const int rem_g  = nt % n_ce;
-            int ce = 0, g_rank = 0, g_sz = base_g;
-            const int big_lim = rem_g * (base_g + 1);
-            if (tid < big_lim) {
-                g_sz   = base_g + 1;
-                ce     = tid / g_sz;
-                g_rank = tid % g_sz;
-            } else {
-                g_sz   = base_g;
-                int rt = tid - big_lim;
-                ce     = rem_g + rt / g_sz;
-                g_rank = rt % g_sz;
-            }
+            return;
+        }
+
+        // Dynamic block-granular scheduling: all threads pull (expert, block) units for
+        // gate+up, then (expert, 4 super-rows) units for down. This removes the tail
+        // imbalance when n_ce is not a multiple of nt, with bit-identical per-row math.
+        const int total_p1 = n_ce * 16;
+        for (;;) {
+            const int u = next_p1.fetch_add(1, std::memory_order_relaxed);
+            if (u >= total_p1) break;
+            const int ce  = u >> 4;
+            const int blk = u & 15;
+            const int start = slot->cold_off[ce];
+            run_phase1_block(ce, blk, &inter_q8[start][0].b,
+                             (int)(16 * sizeof(PaddedQ8)), (int)sizeof(PaddedQ8));
+        }
+        p1_arrived.fetch_add(1, std::memory_order_acq_rel);
+        while (p1_arrived.load(std::memory_order_acquire) < nt) cpu_pause();
+
+        constexpr int kP2StRows = 4;               // 64 output rows per work unit
+        constexpr int kP2Units  = 128 / kP2StRows; // 32 units per expert
+        const int total_p2 = n_ce * kP2Units;
+        for (;;) {
+            const int u = next_p2.fetch_add(1, std::memory_order_relaxed);
+            if (u >= total_p2) break;
+            const int ce = u / kP2Units;
+            const int sr0 = (u - ce * kP2Units) * kP2StRows;
+            const int sr1 = sr0 + kP2StRows;
             const int start = slot->cold_off[ce];
             const int cnt   = slot->cold_off[ce + 1] - start;
-            if (cnt <= 0) return;
-
-            // Phase 1: disjoint blk range in [0, 16)
-            const int b0 = (16 * g_rank) / g_sz;
-            const int b1 = (16 * (g_rank + 1)) / g_sz;
-            for (int blk = b0; blk < b1; ++blk) {
-                run_phase1_block(ce, blk, &inter_q8[start][0].b, (int)(16 * sizeof(PaddedQ8)), (int)sizeof(PaddedQ8));
-            }
-            if (g_sz > 1) {
-                exp_p1_done[ce].v.fetch_add(1, std::memory_order_release);
-                while (exp_p1_done[ce].v.load(std::memory_order_acquire) < g_sz) cpu_pause();
-            }
-
-            // Copy compact contiguous inter_q8[start..start+cnt-1] to local stack for fast Phase 2!
+            if (cnt <= 0) continue;
             alignas(64) block_q8_1 loc_q8[8][16];
             float id_buf[8][16], is_buf[8][16];
             const block_q8_1* x_ptrs[8];
@@ -1812,9 +1819,6 @@ struct HybridCpuMoEPool {
                 xd_ptrs[i] = id_buf[i];
                 xs_ptrs[i] = is_buf[i];
             }
-            // Phase 2: disjoint st_row range in [0, 128) (2048 rows / 16)
-            const int sr0 = (128 * g_rank) / g_sz;
-            const int sr1 = (128 * (g_rank + 1)) / g_sz;
             run_phase2_range(ce, sr0, sr1, x_ptrs, xd_ptrs, xs_ptrs);
         }
     }
@@ -1848,9 +1852,9 @@ struct HybridCpuMoEPool {
                     }
                 }
                 cur_n_ce = n_ce;
-                if (n_ce < n_threads) {
-                    for (int c = 0; c < n_ce; ++c) exp_p1_done[c].v.store(0, std::memory_order_relaxed);
-                }
+                next_p1.store(0, std::memory_order_relaxed);
+                p1_arrived.store(0, std::memory_order_relaxed);
+                next_p2.store(0, std::memory_order_relaxed);
                 uint32_t next_ep = work_epoch.load(std::memory_order_relaxed) + 1u;
                 work_epoch.store(next_ep, std::memory_order_release);
 
