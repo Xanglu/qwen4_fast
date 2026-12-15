@@ -2217,7 +2217,12 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const int* __restrict__ d_base_pos, int base_pos_imm, int kv_mode,
     const TreeSpecIQ* __restrict__ tree_spec = nullptr,
     int8_t* __restrict__ idx_spec_k_s8 = nullptr,
-    float* __restrict__ idx_spec_k_sc = nullptr
+    float* __restrict__ idx_spec_k_sc = nullptr,
+    void* __restrict__ k_cache_hi = nullptr,
+    void* __restrict__ v_cache_hi = nullptr,
+    half* __restrict__ k_scales_hi = nullptr,
+    half* __restrict__ v_scales_hi = nullptr,
+    int kv_vram_cap = 0
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2226,6 +2231,11 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     const bool do_tree = (tree_spec != nullptr && !tree_spec->is_linear);
     int store_pos = base_pos + b;
     int pos = do_tree ? (base_pos + (int)tree_spec->depth[b]) : store_pos;
+    const bool kv_hi = (k_cache_hi != nullptr) && (store_pos >= kv_vram_cap);
+    void* kc = kv_hi ? k_cache_hi : k_cache;
+    void* vc = kv_hi ? v_cache_hi : v_cache;
+    half* ks = (kv_mode != 0) ? (kv_hi ? k_scales_hi : k_scales) : nullptr;
+    half* vs = (kv_mode != 0) ? (kv_hi ? v_scales_hi : v_scales) : nullptr;
 
     if (y < 16) {
         const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
@@ -2278,13 +2288,13 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         }
         size_t base_k = (size_t)store_pos * 2 + kh;
         if (kv_mode == 0) {
-            reinterpret_cast<__nv_bfloat16*>(k_cache)[base_k * 256 + d] = __float2bfloat16(x);
+            reinterpret_cast<__nv_bfloat16*>(kc)[base_k * 256 + d] = __float2bfloat16(x);
         } else if (kv_mode == 1) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
-            reinterpret_cast<int8_t*>(k_cache)[base_k * 256 + d] = (int8_t)q;
-            if ((d & 31) == 0) k_scales[base_k * 8 + (d >> 5)] = __float2half(sc);
+            reinterpret_cast<int8_t*>(kc)[base_k * 256 + d] = (int8_t)q;
+            if ((d & 31) == 0) ks[base_k * 8 + (d >> 5)] = __float2half(sc);
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2292,22 +2302,22 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
-                reinterpret_cast<uint8_t*>(k_cache)[base_k * 128 + (d >> 1)] = packed;
+                reinterpret_cast<uint8_t*>(kc)[base_k * 128 + (d >> 1)] = packed;
             }
-            if ((d & 31) == 0) k_scales[base_k * 8 + (d >> 5)] = __float2half(sc);
+            if ((d & 31) == 0) ks[base_k * 8 + (d >> 5)] = __float2half(sc);
         }
     } else if (y < 20) {
         int vh = y - 18;
         float x = __bfloat162float(v_raw[((size_t)b * 2 + vh) * 256 + d]);
         size_t base_v = (size_t)store_pos * 2 + vh;
         if (kv_mode == 0) {
-            reinterpret_cast<__nv_bfloat16*>(v_cache)[base_v * 256 + d] = __float2bfloat16(x);
+            reinterpret_cast<__nv_bfloat16*>(vc)[base_v * 256 + d] = __float2bfloat16(x);
         } else if (kv_mode == 1) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
-            reinterpret_cast<int8_t*>(v_cache)[base_v * 256 + d] = (int8_t)q;
-            if ((d & 31) == 0) v_scales[base_v * 8 + (d >> 5)] = __float2half(sc);
+            reinterpret_cast<int8_t*>(vc)[base_v * 256 + d] = (int8_t)q;
+            if ((d & 31) == 0) vs[base_v * 8 + (d >> 5)] = __float2half(sc);
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2315,9 +2325,9 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
-                reinterpret_cast<uint8_t*>(v_cache)[base_v * 128 + (d >> 1)] = packed;
+                reinterpret_cast<uint8_t*>(vc)[base_v * 128 + (d >> 1)] = packed;
             }
-            if ((d & 31) == 0) v_scales[base_v * 8 + (d >> 5)] = __float2half(sc);
+            if ((d & 31) == 0) vs[base_v * 8 + (d >> 5)] = __float2half(sc);
         }
     } else if (y < 24) {
         // idx_q head ih = y - 20 (all 256 threads hit __syncthreads cleanly!)
@@ -2425,8 +2435,13 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
     void* const* __restrict__ v_caches,
     half* const* __restrict__ k_scales,
     half* const* __restrict__ v_scales,
+    void* const* __restrict__ k_caches_hi,
+    void* const* __restrict__ v_caches_hi,
+    half* const* __restrict__ k_scales_hi,
+    half* const* __restrict__ v_scales_hi,
     const int* __restrict__ d_base_pos, int base_pos_imm,
-    const int8_t* __restrict__ commit_path, int commit_n
+    const int8_t* __restrict__ commit_path, int commit_n,
+    int kv_vram_cap
 ) {
     if (commit_path == nullptr || commit_n <= 1) return;
     int qi = blockIdx.x;
@@ -2434,34 +2449,41 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
     int d  = threadIdx.x;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
 
-    void* kc = k_caches[qi];
-    void* vc = v_caches[qi];
-    half* ks = (KV_MODE != 0) ? k_scales[qi] : nullptr;
-    half* vs = (KV_MODE != 0) ? v_scales[qi] : nullptr;
-
     for (int m = 1; m < commit_n; ++m) {
         int src_b = (int)commit_path[m];
         if (src_b == m) continue;
         size_t s_row = (size_t)(base_pos + src_b) * 2 + kh;
         size_t d_row = (size_t)(base_pos + m)     * 2 + kh;
+        const size_t s_pos = (size_t)(base_pos + src_b);
+        const size_t d_pos = (size_t)(base_pos + m);
+        const bool s_hi = (k_caches_hi != nullptr && k_caches_hi[qi] != nullptr && s_pos >= (size_t)kv_vram_cap);
+        const bool d_hi = (k_caches_hi != nullptr && k_caches_hi[qi] != nullptr && d_pos >= (size_t)kv_vram_cap);
+        const void* kc_s = s_hi ? k_caches_hi[qi] : k_caches[qi];
+        void*       kc_d = d_hi ? k_caches_hi[qi] : k_caches[qi];
+        const void* vc_s = s_hi ? v_caches_hi[qi] : v_caches[qi];
+        void*       vc_d = d_hi ? v_caches_hi[qi] : v_caches[qi];
+        const half* ks_s = (KV_MODE != 0) ? (s_hi ? k_scales_hi[qi] : k_scales[qi]) : nullptr;
+        half*       ks_d = (KV_MODE != 0) ? (d_hi ? k_scales_hi[qi] : k_scales[qi]) : nullptr;
+        const half* vs_s = (KV_MODE != 0) ? (s_hi ? v_scales_hi[qi] : v_scales[qi]) : nullptr;
+        half*       vs_d = (KV_MODE != 0) ? (d_hi ? v_scales_hi[qi] : v_scales[qi]) : nullptr;
         if constexpr (KV_MODE == 0) {
-            reinterpret_cast<__nv_bfloat16*>(kc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(kc)[s_row * 256 + d];
-            reinterpret_cast<__nv_bfloat16*>(vc)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(vc)[s_row * 256 + d];
+            reinterpret_cast<__nv_bfloat16*>(kc_d)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(kc_s)[s_row * 256 + d];
+            reinterpret_cast<__nv_bfloat16*>(vc_d)[d_row * 256 + d] = reinterpret_cast<const __nv_bfloat16*>(vc_s)[s_row * 256 + d];
         } else if constexpr (KV_MODE == 1) {
-            reinterpret_cast<int8_t*>(kc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(kc)[s_row * 256 + d];
-            reinterpret_cast<int8_t*>(vc)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(vc)[s_row * 256 + d];
+            reinterpret_cast<int8_t*>(kc_d)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(kc_s)[s_row * 256 + d];
+            reinterpret_cast<int8_t*>(vc_d)[d_row * 256 + d] = reinterpret_cast<const int8_t*>(vc_s)[s_row * 256 + d];
             if (d < 8) {
-                ks[d_row * 8 + d] = ks[s_row * 8 + d];
-                vs[d_row * 8 + d] = vs[s_row * 8 + d];
+                ks_d[d_row * 8 + d] = ks_s[s_row * 8 + d];
+                vs_d[d_row * 8 + d] = vs_s[s_row * 8 + d];
             }
         } else {
             if (d < 128) {
-                reinterpret_cast<uint8_t*>(kc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(kc)[s_row * 128 + d];
-                reinterpret_cast<uint8_t*>(vc)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(vc)[s_row * 128 + d];
+                reinterpret_cast<uint8_t*>(kc_d)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(kc_s)[s_row * 128 + d];
+                reinterpret_cast<uint8_t*>(vc_d)[d_row * 128 + d] = reinterpret_cast<const uint8_t*>(vc_s)[s_row * 128 + d];
             }
             if (d < 8) {
-                ks[d_row * 8 + d] = ks[s_row * 8 + d];
-                vs[d_row * 8 + d] = vs[s_row * 8 + d];
+                ks_d[d_row * 8 + d] = ks_s[s_row * 8 + d];
+                vs_d[d_row * 8 + d] = vs_s[s_row * 8 + d];
             }
         }
     }

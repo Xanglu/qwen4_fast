@@ -618,16 +618,66 @@ struct PleDirect {
 // Maps the PLE GGUF read-only via CreateFileMappingA / MapViewOfFile WITHOUT cudaHostRegister,
 // keeping pinned host RAM usage at 0 GiB (avoids WDDM GART / pinned-RAM OOM on 32 GiB Windows hosts
 // while leveraging the OS standby file cache for hot rows).
+static std::vector<int> ple_io_worker_cpus() {
+    std::vector<int> primary, allowed, siblings;
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    const bool has_aff = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const int ncpu = (int)si.dwNumberOfProcessors;
+    for (int i = 0; i < ncpu && i < 64; ++i)
+        if (!has_aff || (proc_mask & ((DWORD_PTR)1 << i))) allowed.push_back(i);
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+            size_t off = 0;
+            while (off < len) {
+                auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0) {
+                    const GROUP_AFFINITY& ga = info->Processor.GroupMask[0];
+                    if (ga.Group == 0) {
+                        KAFFINITY mask = has_aff ? (ga.Mask & proc_mask) : ga.Mask;
+                        if (mask != 0) {
+                            unsigned long bit = 0;
+                            if (_BitScanForward64(&bit, (unsigned long long)mask)) primary.push_back((int)bit);
+                        }
+                    }
+                }
+                if (info->Size == 0) break;
+                off += info->Size;
+            }
+        }
+    }
+    for (int c : allowed)
+        if (std::find(primary.begin(), primary.end(), c) == primary.end()) siblings.push_back(c);
+    return siblings;
+}
+
 struct PleDirect {
     int            fd         = -1;
     uint32_t       alg        = 4096;
     uint64_t       rows_total = 0;
+    uint64_t       tensor_off = 0;
+    uint64_t       file_size  = 0;
     uint32_t       row_bytes  = 0;
     HANDLE         h_file     = INVALID_HANDLE_VALUE;
+    HANDLE         h_dio      = INVALID_HANDLE_VALUE;
     HANDLE         h_map      = nullptr;
     const uint8_t* map_base   = nullptr;
     const uint8_t* tbl_base   = nullptr;
     PleReadStats*  stats      = nullptr;
+    // Windows overlapped unbuffered reader for small (decode) batches.
+    std::vector<HANDLE>     dio_events;
+    std::vector<OVERLAPPED> dio_ovs;
+    std::vector<int>        dio_slot_block;
+    std::vector<uint8_t>    dio_slot_async;
+    std::vector<uint64_t>   dio_blocks;
+    uint8_t*                dio_arena = nullptr;
+    size_t                  dio_arena_bytes = 0;
+    size_t                  dio_arena_cap = 0;
 
     // Decode stages 128 scattered rows per verify step. When those pages are not in the
     // Windows standby cache, a single thread serializes up to 128 page-ins; a small pool
@@ -642,6 +692,15 @@ struct PleDirect {
     std::atomic<size_t> io_next{0}, io_done{0};
     bool io_quit = false;
     int  io_worker_count = 0;
+
+    // Host-side row cache + reusable prefetch/miss buffers (Windows previously relied only
+    // on the OS standby cache and had no row cache, unlike the Linux O_DIRECT path).
+    std::vector<int64_t> cache_keys;
+    std::vector<uint8_t> cache_data;
+    std::unordered_map<int64_t, uint32_t> cache_map;
+    size_t cache_next = 0;
+    std::vector<int> io_miss_idx;
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> prefetch_ranges;
 
     ~PleDirect() { close(); }
 
@@ -666,26 +725,71 @@ struct PleDirect {
             return false;
         }
         rows_total = info.rows;
+        tensor_off = info.data_off;
+        file_size  = info.file_size;
         row_bytes  = info.row_bytes;
         tbl_base   = map_base + info.data_off;
+        h_dio = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h_dio != INVALID_HANDLE_VALUE) {
+            const int K = 32;
+            dio_events.resize(K);
+            dio_ovs.resize(K);
+            dio_slot_block.assign(K, -1);
+            dio_slot_async.assign(K, 0);
+            bool ok = true;
+            for (int k = 0; k < K; ++k) {
+                dio_events[k] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                if (!dio_events[k]) { ok = false; break; }
+            }
+            if (!ok) {
+                for (auto h : dio_events) if (h) CloseHandle(h);
+                dio_events.clear(); dio_ovs.clear();
+                CloseHandle(h_dio); h_dio = INVALID_HANDLE_VALUE;
+            }
+        }
         if (const char* e = std::getenv("QWEN4_PLE_IO_THREADS")) {
             io_worker_count = std::atoi(e);
         } else {
             unsigned hc = std::thread::hardware_concurrency();
-            io_worker_count = (int)std::min<unsigned>(16u, std::max<unsigned>(4u, hc));
+            // The CPU MoE pool's spinning workers pin the physical cores; keep the
+            // page-fault workers on the SMT siblings (8 on a 7800X3D) and modest in count.
+            io_worker_count = (int)std::min<unsigned>(8u, std::max<unsigned>(4u, hc));
         }
         if (io_worker_count < 0) io_worker_count = 0;
         if (io_worker_count > 32) io_worker_count = 32;
+        const std::vector<int> io_cpus = ple_io_worker_cpus();
         io_quit = false;
         io_workers.reserve((size_t)io_worker_count);
         for (int t = 0; t < io_worker_count; ++t) {
-            io_workers.emplace_back([this]() { io_worker_loop(); });
+            const int cpu = io_cpus.empty() ? -1 : io_cpus[(size_t)t % io_cpus.size()];
+            io_workers.emplace_back([this, cpu]() {
+                if (cpu >= 0 && cpu < 64) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << cpu);
+                io_worker_loop();
+            });
         }
         return true;
     }
 
-    bool set_row_cache(size_t, std::string&) { return true; }
-    size_t row_cache_rows() const { return 0; }
+    bool set_row_cache(size_t cap_rows, std::string& err) {
+        cache_keys.clear(); cache_data.clear(); cache_map.clear(); cache_next = 0;
+        if (cap_rows == 0) return true;
+        if (cap_rows > PLE_DIRECT_CACHE_MAX) {
+            err = "unsupported PLE row cache capacity";
+            return false;
+        }
+        try {
+            cache_keys.assign(cap_rows, (int64_t)-1);
+            cache_data.resize(cap_rows * (size_t)row_bytes);
+            cache_map.reserve(cap_rows);
+        } catch (const std::bad_alloc&) {
+            cache_keys.clear(); cache_data.clear(); cache_map.clear();
+            err = "failed to allocate PLE row cache";
+            return false;
+        }
+        return true;
+    }
+    size_t row_cache_rows() const { return cache_keys.size(); }
 
     void stop_workers() {
         if (io_workers.empty()) return;
@@ -702,6 +806,11 @@ struct PleDirect {
 
     void close() {
         stop_workers();
+        if (h_dio != INVALID_HANDLE_VALUE) { CloseHandle(h_dio); h_dio = INVALID_HANDLE_VALUE; }
+        for (auto h : dio_events) if (h) CloseHandle(h);
+        dio_events.clear(); dio_ovs.clear(); dio_slot_block.clear(); dio_slot_async.clear();
+        if (dio_arena) { VirtualFree(dio_arena, 0, MEM_RELEASE); dio_arena = nullptr; }
+        dio_arena_bytes = dio_arena_cap = 0;
         if (map_base) { UnmapViewOfFile(map_base); map_base = nullptr; tbl_base = nullptr; }
         if (h_map)    { CloseHandle(h_map); h_map = nullptr; }
         if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
@@ -714,8 +823,9 @@ struct PleDirect {
         uint8_t* dst = io_dst;
         const size_t n = io_n;
         for (;;) {
-            size_t i = io_next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= n) break;
+            size_t j = io_next.fetch_add(1, std::memory_order_relaxed);
+            if (j >= n) break;
+            size_t i = (size_t)io_miss_idx[j];
             memcpy(dst + i * rb, base + (size_t)rows[i] * rb, rb);
         }
     }
@@ -739,6 +849,116 @@ struct PleDirect {
         }
     }
 
+    bool read_miss_blocks_unbuffered(const int64_t* rows, uint8_t* dst, std::string& err) {
+        const size_t rb = row_bytes;
+        const size_t n_miss = io_miss_idx.size();
+        dio_blocks.clear();
+        dio_blocks.reserve(n_miss * 2);
+        for (size_t j = 0; j < n_miss; ++j) {
+            const int64_t r = rows[io_miss_idx[j]];
+            const uint64_t off = tensor_off + (uint64_t)r * rb;
+            const uint64_t b0 = off >> 12;
+            dio_blocks.push_back(b0);
+            if ((size_t)(off & 4095) + rb > 4096) dio_blocks.push_back(b0 + 1);
+        }
+        std::sort(dio_blocks.begin(), dio_blocks.end());
+        dio_blocks.erase(std::unique(dio_blocks.begin(), dio_blocks.end()), dio_blocks.end());
+        const size_t nb = dio_blocks.size();
+        const size_t need = nb * 4096;
+        if (need > dio_arena_cap) {
+            if (dio_arena) VirtualFree(dio_arena, 0, MEM_RELEASE);
+            dio_arena = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, need, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            dio_arena_cap = dio_arena ? need : 0;
+            if (!dio_arena) { err = "VirtualAlloc PLE read arena failed"; return false; }
+        }
+        dio_arena_bytes = need;
+        const int K = (int)dio_events.size();
+        auto fill_from_map = [&](size_t bj) {
+            const uint64_t off = dio_blocks[bj] * 4096ULL;
+            uint8_t* d = dio_arena + bj * 4096;
+            if (off < file_size) {
+                const size_t avail = (size_t)std::min<uint64_t>(4096, file_size - off);
+                memcpy(d, map_base + off, avail);
+                if (avail < 4096) memset(d + avail, 0, 4096 - avail);
+            } else {
+                memset(d, 0, 4096);
+            }
+        };
+        auto issue = [&](int slot, size_t bj) {
+            dio_slot_block[slot] = (int)bj;
+            ResetEvent(dio_events[slot]);
+            OVERLAPPED& o = dio_ovs[slot];
+            memset(&o, 0, sizeof(o));
+            o.hEvent = dio_events[slot];
+            const uint64_t off = dio_blocks[bj] * 4096ULL;
+            if (off + 4096 > file_size) {
+                fill_from_map(bj);
+                dio_slot_async[slot] = 0;
+                SetEvent(dio_events[slot]);
+                return;
+            }
+            o.Offset = (DWORD)(off & 0xFFFFFFFFULL);
+            o.OffsetHigh = (DWORD)(off >> 32);
+            BOOL ok = ReadFile(h_dio, dio_arena + bj * 4096, 4096, nullptr, &o);
+            if (ok) {
+                dio_slot_async[slot] = 0;
+                SetEvent(dio_events[slot]);
+            } else if (GetLastError() == ERROR_IO_PENDING) {
+                dio_slot_async[slot] = 1;
+            } else {
+                CancelIoEx(h_dio, &o);
+                fill_from_map(bj);
+                dio_slot_async[slot] = 0;
+                SetEvent(dio_events[slot]);
+            }
+        };
+        size_t next_blk = 0, completed = 0;
+        for (int s = 0; s < K && next_blk < nb; ++s) issue(s, next_blk++);
+        while (completed < nb) {
+            DWORD w = WaitForMultipleObjects((DWORD)K, dio_events.data(), FALSE, INFINITE);
+            if (w < WAIT_OBJECT_0 || w >= WAIT_OBJECT_0 + (DWORD)K) {
+                err = "WaitForMultipleObjects failed in PLE unbuffered reader";
+                return false;
+            }
+            const int s = (int)(w - WAIT_OBJECT_0);
+            const int bj = dio_slot_block[s];
+            if (bj < 0) { err = "PLE unbuffered slot state error"; return false; }
+            if (dio_slot_async[s]) {
+                DWORD got = 0;
+                BOOL ok = GetOverlappedResult(h_dio, &dio_ovs[s], &got, FALSE);
+                if (!ok || got != 4096) {
+                    fill_from_map((size_t)bj);
+                }
+            }
+            completed++;
+            if (next_blk < nb) {
+                issue(s, next_blk++);
+            } else {
+                ResetEvent(dio_events[s]);
+                dio_slot_block[s] = -1;
+            }
+        }
+        for (size_t j = 0; j < n_miss; ++j) {
+            const size_t i = (size_t)io_miss_idx[j];
+            const int64_t r = rows[i];
+            const uint64_t off = tensor_off + (uint64_t)r * rb;
+            const uint64_t b0 = off >> 12;
+            const size_t in = (size_t)(off & 4095);
+            const size_t bj = (size_t)(std::lower_bound(dio_blocks.begin(), dio_blocks.end(), b0) - dio_blocks.begin());
+            const uint8_t* src = dio_arena + bj * 4096 + in;
+            uint8_t* d = dst + i * rb;
+            if (in + rb <= 4096) {
+                memcpy(d, src, rb);
+            } else {
+                const size_t first = 4096 - in;
+                memcpy(d, src, first);
+                const size_t bj2 = bj + 1;
+                memcpy(d + first, dio_arena + bj2 * 4096, rb - first);
+            }
+        }
+        return true;
+    }
+
     bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool count_stats = true) {
         if (!tbl_base) { err = "PLE mmap not open"; return false; }
         for (size_t i = 0; i < n; ++i) {
@@ -753,27 +973,97 @@ struct PleDirect {
             stats->bytes += n * row_bytes;
         }
         if (n == 0) return true;
-        if (io_worker_count == 0 || n < 16) {
-            for (size_t i = 0; i < n; ++i)
-                memcpy(dst + i * row_bytes, tbl_base + (size_t)rows[i] * row_bytes, row_bytes);
+        const size_t rb = row_bytes;
+        const bool cached = !cache_keys.empty();
+        io_miss_idx.clear();
+        if (cached) io_miss_idx.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t r = rows[i];
+            if (cached) {
+                auto it = cache_map.find(r);
+                if (it != cache_map.end()) {
+                    memcpy(dst + i * rb, cache_data.data() + (size_t)it->second * rb, rb);
+                    if (count_stats && stats) ++stats->hits;
+                    continue;
+                }
+            }
+            io_miss_idx.push_back((int)i);
+        }
+        const size_t n_miss = io_miss_idx.size();
+        if (n_miss == 0) return true;
+
+        static const bool async_unbuffered = []() {
+            const char* e = std::getenv("QWEN4_PLE_ASYNC");
+            return e && e[0] != '0';  // opt-in; mapped page cache path is faster on this host
+        }();
+        if (async_unbuffered && h_dio != INVALID_HANDLE_VALUE && n <= 1024) {
+            if (!read_miss_blocks_unbuffered(rows, dst, err)) return false;
+            if (cached) {
+                for (size_t j = 0; j < n_miss; ++j) {
+                    const size_t i = (size_t)io_miss_idx[j];
+                    const int64_t r = rows[i];
+                    if (cache_map.find(r) != cache_map.end()) continue;
+                    const int64_t old = cache_keys[cache_next];
+                    if (old >= 0) cache_map.erase(old);
+                    memcpy(cache_data.data() + cache_next * rb, dst + i * rb, rb);
+                    cache_keys[cache_next] = r;
+                    cache_map.emplace(r, (uint32_t)cache_next);
+                    cache_next = (cache_next + 1) % cache_keys.size();
+                }
+            }
             return true;
         }
-        {
-            std::lock_guard<std::mutex> lk(io_mu);
-            io_rows = rows;
-            io_dst  = dst;
-            io_n    = n;
-            io_next.store(0, std::memory_order_relaxed);
-            io_done.store(0, std::memory_order_relaxed);
-            io_gen++;
+
+        // Ask the OS to page in scattered rows concurrently (previously only <=256 rows).
+        if (n_miss >= 8) {
+            prefetch_ranges.resize(n_miss);
+            for (size_t j = 0; j < n_miss; ++j) {
+                const size_t i = (size_t)io_miss_idx[j];
+                prefetch_ranges[j].VirtualAddress = const_cast<uint8_t*>(tbl_base + (size_t)rows[i] * rb);
+                prefetch_ranges[j].NumberOfBytes = (SIZE_T)rb;
+            }
+            const size_t kBatch = 2048;
+            for (size_t j = 0; j < n_miss; j += kBatch) {
+                const size_t cnt = std::min(kBatch, n_miss - j);
+                PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)cnt, prefetch_ranges.data() + j, 0);
+            }
         }
-        io_cv_work.notify_all();
-        io_run_slice();
-        {
-            std::unique_lock<std::mutex> lk(io_mu);
-            io_cv_done.wait(lk, [&]() {
-                return io_done.load(std::memory_order_acquire) == (size_t)io_worker_count;
-            });
+        if (n_miss < 16 || io_worker_count == 0) {
+            for (size_t j = 0; j < n_miss; ++j) {
+                const size_t i = (size_t)io_miss_idx[j];
+                memcpy(dst + i * rb, tbl_base + (size_t)rows[i] * rb, rb);
+            }
+        } else {
+            {
+                std::lock_guard<std::mutex> lk(io_mu);
+                io_rows = rows;
+                io_dst  = dst;
+                io_n    = n_miss;
+                io_next.store(0, std::memory_order_relaxed);
+                io_done.store(0, std::memory_order_relaxed);
+                io_gen++;
+            }
+            io_cv_work.notify_all();
+            io_run_slice();
+            {
+                std::unique_lock<std::mutex> lk(io_mu);
+                io_cv_done.wait(lk, [&]() {
+                    return io_done.load(std::memory_order_acquire) == (size_t)io_worker_count;
+                });
+            }
+        }
+        if (cached) {
+            for (size_t j = 0; j < n_miss; ++j) {
+                const size_t i = (size_t)io_miss_idx[j];
+                const int64_t r = rows[i];
+                if (cache_map.find(r) != cache_map.end()) continue;
+                const int64_t old = cache_keys[cache_next];
+                if (old >= 0) cache_map.erase(old);
+                memcpy(cache_data.data() + cache_next * rb, dst + i * rb, rb);
+                cache_keys[cache_next] = r;
+                cache_map.emplace(r, (uint32_t)cache_next);
+                cache_next = (cache_next + 1) % cache_keys.size();
+            }
         }
         return true;
     }
@@ -796,3 +1086,5 @@ struct PleDirect {
 #endif  // __linux__ / _WIN32
 
 }  // namespace q4iq
+
+
