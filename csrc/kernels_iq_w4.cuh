@@ -3152,7 +3152,9 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
     int* __restrict__ tile_exp,       // optional [PF_TILE_CAP] (nullable for B <= 64)
     int* __restrict__ tile_start,     // optional [PF_TILE_CAP]
     int* __restrict__ tile_cnt,       // optional [PF_TILE_CAP]
-    int* __restrict__ n_tiles_out     // optional [1]
+    int* __restrict__ n_tiles_out,    // optional [1]
+    uint32_t* __restrict__ host_flag = nullptr,
+    uint32_t host_flag_seq = 0
 ) {
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     __shared__ int s_cnt[256];
@@ -3229,6 +3231,13 @@ __global__ void __launch_bounds__(256) k_moe_group_tokens_wl(
         int pos = s_off[e] + atomicAdd(&s_cnt[e], 1);
         sorted_tok[pos]  = i >> 3;
         sorted_slot[pos] = i & 7;
+    }
+    if (host_flag != nullptr) {
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            *(volatile uint32_t*)host_flag = host_flag_seq;
+        }
     }
 }
 
