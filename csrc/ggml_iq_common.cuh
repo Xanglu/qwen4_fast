@@ -181,6 +181,7 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_
 // Grid: (B, K/256), Block: (256) -> 8 warps? No: 1 warp = 32 threads = 1 block_q8_1!
 // Better: Grid: (B, K/128), Block: (128) -> 4 warps = 4 blocks of 32 elems!
 // ============================================================================
+#ifndef Q4IQ_COMMON_NO_DEVICE_KERNELS
 __global__ void k_quantize_bf16_to_q8_1(
     const __nv_bfloat16* __restrict__ x, // [B, K]
     block_q8_1* __restrict__ out,        // [B, K/32]
@@ -213,6 +214,8 @@ __global__ void k_quantize_bf16_to_q8_1(
         dst->ds = __floats2half2_rn(d, d * (float)sum_q);
     }
 }
+#endif
+
 
 // ============================================================================
 // UNIFIED 8-LANE-PER-256-ELEMENT MULTI-TOKEN DOT PRODUCTS (B_TOK = 1..8)

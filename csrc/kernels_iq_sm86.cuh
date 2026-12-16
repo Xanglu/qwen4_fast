@@ -1939,6 +1939,10 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
     int gid  = lane >> 2;
     int gth  = lane &  3;
 
+    int g_start = (blockIdx.x * 4 + wid) * 8;
+    int g_step  = gridDim.x * 32;
+    if (g_start >= n_groups) return;
+
     uint32_t a_reg[M_TILES][4][4];
     float q_sc0[M_TILES], q_sc1[M_TILES];
     #pragma unroll
@@ -1958,9 +1962,6 @@ __global__ void __launch_bounds__(128) k_qsa_idx_score_s8tc(
             a_reg[mt][ks][3] = (r1 < max_r) ? *reinterpret_cast<const uint32_t*>(idx_q_s8 + r1 * 128 + c1) : 0u;
         }
     }
-
-    int g_start = (blockIdx.x * 4 + wid) * 8;
-    int g_step  = gridDim.x * 32;
 
     for (int gb = g_start; gb < n_groups; gb += g_step) {
         int gn = gb + gid;
@@ -2222,7 +2223,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     void* __restrict__ v_cache_hi = nullptr,
     half* __restrict__ k_scales_hi = nullptr,
     half* __restrict__ v_scales_hi = nullptr,
-    int kv_vram_cap = 0
+    int kv_vram_cap = 0,
+    int kv_prefix_i8 = 0
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2289,12 +2291,22 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         size_t base_k = (size_t)store_pos * 2 + kh;
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(kc)[base_k * 256 + d] = __float2bfloat16(x);
-        } else if (kv_mode == 1) {
+        } else if ((kv_mode == 1) || (kv_prefix_i8 && !kv_hi)) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(kc)[base_k * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) ks[base_k * 8 + (d >> 5)] = __float2half(sc);
+            if (kv_prefix_i8 && !kv_hi && store_pos + 8 >= kv_vram_cap) {
+                // Near the prefix boundary also keep the int4 host copy current for commits.
+                float sc4 = amax * (1.0f / 7.0f);
+                int q4 = (amax > 0.0f) ? max(-7, min(7, __float2int_rn(x * (7.0f / amax)))) : 0;
+                int q4h = __shfl_down_sync(0xFFFFFFFFu, q4, 1);
+                if ((d & 1) == 0)
+                    reinterpret_cast<uint8_t*>(k_cache_hi)[base_k * 128 + (d >> 1)] =
+                        (uint8_t)((q4 + 8) & 0xF) | (uint8_t)(((q4h + 8) & 0xF) << 4);
+                if ((d & 31) == 0) k_scales_hi[base_k * 8 + (d >> 5)] = __float2half(sc4);
+            }
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2312,12 +2324,21 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         size_t base_v = (size_t)store_pos * 2 + vh;
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(vc)[base_v * 256 + d] = __float2bfloat16(x);
-        } else if (kv_mode == 1) {
+        } else if ((kv_mode == 1) || (kv_prefix_i8 && !kv_hi)) {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(vc)[base_v * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) vs[base_v * 8 + (d >> 5)] = __float2half(sc);
+            if (kv_prefix_i8 && !kv_hi && store_pos + 8 >= kv_vram_cap) {
+                float sc4 = amax * (1.0f / 7.0f);
+                int q4 = (amax > 0.0f) ? max(-7, min(7, __float2int_rn(x * (7.0f / amax)))) : 0;
+                int q4h = __shfl_down_sync(0xFFFFFFFFu, q4, 1);
+                if ((d & 1) == 0)
+                    reinterpret_cast<uint8_t*>(v_cache_hi)[base_v * 128 + (d >> 1)] =
+                        (uint8_t)((q4 + 8) & 0xF) | (uint8_t)(((q4h + 8) & 0xF) << 4);
+                if ((d & 31) == 0) v_scales_hi[base_v * 8 + (d >> 5)] = __float2half(sc4);
+            }
         } else {
             float amax = warp_reduce_max(fabsf(x));
             float sc = amax * (1.0f / 7.0f);
@@ -2441,7 +2462,7 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
     half* const* __restrict__ v_scales_hi,
     const int* __restrict__ d_base_pos, int base_pos_imm,
     const int8_t* __restrict__ commit_path, int commit_n,
-    int kv_vram_cap
+    int kv_vram_cap, int kv_prefix_i8 = 0
 ) {
     if (commit_path == nullptr || commit_n <= 1) return;
     int qi = blockIdx.x;
@@ -2456,6 +2477,59 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
         size_t d_row = (size_t)(base_pos + m)     * 2 + kh;
         const size_t s_pos = (size_t)(base_pos + src_b);
         const size_t d_pos = (size_t)(base_pos + m);
+        if constexpr (KV_MODE == 2) {
+            if (kv_prefix_i8 != 0) {
+                if (d_pos >= (size_t)kv_vram_cap) {
+                    // Destination is in the int4 host backing; source hi copy is always valid.
+                    const uint8_t* kc_hi_s = reinterpret_cast<const uint8_t*>(k_caches_hi[qi]);
+                    const uint8_t* vc_hi_s = reinterpret_cast<const uint8_t*>(v_caches_hi[qi]);
+                    uint8_t* kc_hi_d = reinterpret_cast<uint8_t*>(k_caches_hi[qi]);
+                    uint8_t* vc_hi_d = reinterpret_cast<uint8_t*>(v_caches_hi[qi]);
+                    if (d < 128) {
+                        kc_hi_d[d_row * 128 + d] = kc_hi_s[s_row * 128 + d];
+                        vc_hi_d[d_row * 128 + d] = vc_hi_s[s_row * 128 + d];
+                    }
+                    if (d < 8) {
+                        k_scales_hi[qi][d_row * 8 + d] = k_scales_hi[qi][s_row * 8 + d];
+                        v_scales_hi[qi][d_row * 8 + d] = v_scales_hi[qi][s_row * 8 + d];
+                    }
+                } else if (s_pos < (size_t)kv_vram_cap) {
+                    const uint8_t* kc_lo_s = reinterpret_cast<const uint8_t*>(k_caches[qi]);
+                    const uint8_t* vc_lo_s = reinterpret_cast<const uint8_t*>(v_caches[qi]);
+                    uint8_t* kc_lo_d = reinterpret_cast<uint8_t*>(k_caches[qi]);
+                    uint8_t* vc_lo_d = reinterpret_cast<uint8_t*>(v_caches[qi]);
+                    kc_lo_d[d_row * 256 + d] = kc_lo_s[s_row * 256 + d];
+                    vc_lo_d[d_row * 256 + d] = vc_lo_s[s_row * 256 + d];
+                    if (d < 8) {
+                        k_scales[qi][d_row * 8 + d] = k_scales[qi][s_row * 8 + d];
+                        v_scales[qi][d_row * 8 + d] = v_scales[qi][s_row * 8 + d];
+                    }
+                } else {
+                    // Rare boundary crossing: src is int4 host spill, dest is int8 prefix.
+                    int blk32 = d >> 5;
+                    half ks4 = k_scales_hi[qi][s_row * 8 + blk32];
+                    half vs4 = v_scales_hi[qi][s_row * 8 + blk32];
+                    uint8_t kb = reinterpret_cast<const uint8_t*>(k_caches_hi[qi])[s_row * 128 + (d >> 1)];
+                    uint8_t vb = reinterpret_cast<const uint8_t*>(v_caches_hi[qi])[s_row * 128 + (d >> 1)];
+                    int kq4 = (d & 1) ? (int)(kb >> 4) : (int)(kb & 0xF);
+                    int vq4 = (d & 1) ? (int)(vb >> 4) : (int)(vb & 0xF);
+                    float kx = (float)(kq4 - 8) * __half2float(ks4);
+                    float vx = (float)(vq4 - 8) * __half2float(vs4);
+                    float kam = warp_reduce_max(fabsf(kx));
+                    float vam = warp_reduce_max(fabsf(vx));
+                    float ksc = kam * (1.0f / 127.0f), vsc = vam * (1.0f / 127.0f);
+                    int kqi = (kam > 0.0f) ? max(-127, min(127, __float2int_rn(kx * (127.0f / kam)))) : 0;
+                    int vqi = (vam > 0.0f) ? max(-127, min(127, __float2int_rn(vx * (127.0f / vam)))) : 0;
+                    reinterpret_cast<int8_t*>(k_caches[qi])[d_row * 256 + d] = (int8_t)kqi;
+                    reinterpret_cast<int8_t*>(v_caches[qi])[d_row * 256 + d] = (int8_t)vqi;
+                    if ((d & 31) == 0) {
+                        k_scales[qi][d_row * 8 + blk32] = __float2half(ksc);
+                        v_scales[qi][d_row * 8 + blk32] = __float2half(vsc);
+                    }
+                }
+                continue;
+            }
+        }
         const bool s_hi = (k_caches_hi != nullptr && k_caches_hi[qi] != nullptr && s_pos >= (size_t)kv_vram_cap);
         const bool d_hi = (k_caches_hi != nullptr && k_caches_hi[qi] != nullptr && d_pos >= (size_t)kv_vram_cap);
         const void* kc_s = s_hi ? k_caches_hi[qi] : k_caches[qi];
@@ -2909,15 +2983,31 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage2_gate_q8(
     float m_max = -1e30f;
     for (int sp = 0; sp < n_splits; ++sp) m_max = fmaxf(m_max, part_m[base + sp]);
 
-    float acc = 0.0f, l_tot = 0.0f;
+    // Compute split weights/l_tot once per block (bit-identical order), then
+    // broadcast via shared memory instead of recomputing 256x per block.
+    __shared__ float s_w[64];
+    __shared__ float s_l_tot;
+    if (d < n_splits) {
+        float lp = part_l[base + d];
+        s_w[d] = (lp > 0.0f) ? __expf(part_m[base + d] - m_max) : 0.0f;
+    }
+    __syncthreads();
+    float acc = 0.0f;
+    if (d == 0) {
+        float lt = 0.0f;
+        for (int sp = 0; sp < n_splits; ++sp) {
+            float lp = part_l[base + sp];
+            if (lp > 0.0f) lt = fmaf(lp, s_w[sp], lt);
+        }
+        s_l_tot = lt;
+    }
     for (int sp = 0; sp < n_splits; ++sp) {
-        float lp = part_l[base + sp];
-        if (lp > 0.0f) {
-            float w = __expf(part_m[base + sp] - m_max);
-            acc   = fmaf(part_O[(base + sp) * 256 + d], w, acc);
-            l_tot = fmaf(lp, w, l_tot);
+        if (part_l[base + sp] > 0.0f) {
+            acc = fmaf(part_O[(base + sp) * 256 + d], s_w[sp], acc);
         }
     }
+    __syncthreads();
+    float l_tot = s_l_tot;
     float gv = sigmoid_f32(__bfloat162float(gate[((size_t)b * 16 + qh) * 256 + d]));
     float val = (l_tot > 0.0f) ? ((acc / l_tot) * gv) : 0.0f;
     __nv_bfloat16 vb = __float2bfloat16(val);
@@ -3007,7 +3097,7 @@ __global__ void __launch_bounds__(256) k_gdn_conv_commit_all30_iq(
 // High-Occupancy Transposed GDN Recurrent v2 (Grid (32, 16), Block (128), S[8] regs/thread, 0 spills!)
 // Wave 24D: TREE_MODE=true adds 12 KB SMEM branch-snapshot buffer for 0-ULP Lattice-DDTree verify!
 template<bool TREE_MODE = false>
-__global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq(
+__global__ void __launch_bounds__(256, 2) k_gdn_recurrence_iq(
     const __nv_bfloat16* __restrict__ qkvz,  // [B, 12288] (0..8191 post-conv QKV)
     const float* __restrict__ ba_raw,        // [B, 64] F32 (0..31=beta, 32..63=alpha)
     const float* __restrict__ ssm_a,         // [32] F32 (-exp(A_log))
@@ -3025,7 +3115,7 @@ __global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq(
     const int tid     = threadIdx.x;
     const int v_local = tid >> 4;   // 0..7
     const int k_lane  = tid & 15;   // 0..15 -> 8 k-elems each
-    const int v_idx   = vtile * 8 + v_local;
+    const int v_idx   = vtile * 16 + v_local;
     const int k0      = k_lane * 8;
 
     const size_t s_off = ((size_t)vh * 128 + v_idx) * 128 + k0;
@@ -3046,16 +3136,16 @@ __global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq(
     const float dtb = dt_bias[vh];
     constexpr float Q_SCALE = 0.08838834764831845f;
 
-    __shared__ float s_q[8][128], s_k[8][128], s_v[8][8];
+    __shared__ float s_q[8][128], s_k[8][128], s_v[8][16];
     __shared__ float s_beta[8], s_decay[8];
-    alignas(16) __shared__ float s_branch_S[TREE_MODE ? 3 : 1][TREE_MODE ? 8 : 1][TREE_MODE ? 128 : 1];
+    alignas(16) __shared__ float s_branch_S[TREE_MODE ? 3 : 1][TREE_MODE ? 16 : 1][TREE_MODE ? 128 : 1];
 
     // Unified 8-token chunked vectorized preload & L2-Norm: 100% 0-DIFF bit-identical across ALL B=1..128!
     const int wid = tid >> 5, lane = tid & 31;
     for (int b0 = 0; b0 < B; b0 += 8) {
         const int chunk = min(8, B - b0);
         if (b0 > 0) __syncthreads();
-        for (int bi = wid; bi < chunk; bi += 4) {
+        for (int bi = wid; bi < chunk; bi += 8) {
             const int b = b0 + bi;
             const __nv_bfloat16* row = qkvz + (size_t)b * 12288;
             uint2 q2 = reinterpret_cast<const uint2*>(row + kh * 128)[lane];
@@ -3072,8 +3162,8 @@ __global__ void __launch_bounds__(128, 4) k_gdn_recurrence_iq(
             float k_inv = rsqrtf(ksq + 1e-6f);
             reinterpret_cast<float4*>(s_q[bi])[lane] = make_float4(qf0.x * q_inv, qf0.y * q_inv, qf1.x * q_inv, qf1.y * q_inv);
             reinterpret_cast<float4*>(s_k[bi])[lane] = make_float4(kf0.x * k_inv, kf0.y * k_inv, kf1.x * k_inv, kf1.y * k_inv);
-            if (lane < 8) {
-                s_v[bi][lane] = __bfloat162float(row[4096 + vh * 128 + vtile * 8 + lane]);
+            if (lane < 16) {
+                s_v[bi][lane] = __bfloat162float(row[4096 + vh * 128 + vtile * 16 + lane]);
             }
             if (lane == 0) {
                 s_beta[bi]  = sigmoid_f32(ba_raw[(size_t)b * 64 + vh]);

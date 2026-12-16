@@ -2410,6 +2410,19 @@ struct HybridCpuMoEPool {
 // ============================================================================
 // Wave 9 GPU Hybrid Doorbell Kernels (STACK:0, static CUDA Graph safe!)
 // ============================================================================
+__global__ void __launch_bounds__(32) k_adapt_wait_progress_iq(int* progress, int idx, int seq) {
+    if (threadIdx.x == 0) {
+        while (atomicAdd(&progress[idx], 0) != seq) { __nanosleep(64); }
+        __threadfence();
+    }
+}
+__global__ void __launch_bounds__(32) k_adapt_set_flag_iq(int* flags, int layer, int seq) {
+    if (threadIdx.x == 0) {
+        __threadfence();
+        atomicExch(&flags[layer], seq);
+    }
+}
+
 __global__ void __launch_bounds__(256) k_router_topk8_group_hybrid_iq(
     const float* __restrict__ logits,       // [B, 256]
     int B,
@@ -2433,22 +2446,48 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_hybrid_iq(
     size_t blob_stride,
     int stage_cap,
     int uva_cold_min = 2,
-    int gpu_cold_pct = 75
+    int gpu_cold_pct = 50,
+    int cpu_hot_target = 0,
+    int* __restrict__ adapt_flags = nullptr,
+    const uint64_t* __restrict__ adapt_ctrl = nullptr,
+    int* __restrict__ adapt_progress = nullptr,
+    int adapt_bucket_layers = 1
 ) {
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    if (adapt_ctrl != nullptr) {
+        const uint64_t amask = adapt_ctrl[0];
+        if (amask != 0ull) {
+            const int aseq = (int)adapt_ctrl[1];
+            const int abl = (adapt_bucket_layers > 0) ? adapt_bucket_layers : 1;
+            if ((layer_id % abl) == 0) {
+                const int ab = layer_id / abl;
+                if (tid == 0) {
+                    if ((amask >> ab) & 1ull) {
+                        while (atomicAdd(&adapt_flags[ab], 0) != aseq) { __nanosleep(64); }
+                        __threadfence();
+                    }
+                    if (adapt_progress != nullptr) {
+                        __threadfence();
+                        atomicExch(&adapt_progress[ab], aseq);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
     __shared__ int   s_ids[64];
     __shared__ float s_tw[64];
     __shared__ int   s_cnt[256];
     __shared__ int   s_hot_off[257];
     __shared__ int   s_cold_off[257];
     __shared__ int     s_w_hc[8], s_w_ha[8], s_w_cc[8], s_w_ca[8];
-    __shared__ int     s_cold_act, s_cold_pairs, s_cold_tot, s_gpu_cold_cnt, s_cpu_taken;
+    __shared__ int     s_cold_act, s_cold_pairs, s_cold_tot, s_gpu_cold_cnt, s_cpu_taken, s_hot_taken;
     __shared__ uint8_t s_route_gpu[256];
     __shared__ uint8_t s_cpu_sel[256];
 
     s_cnt[tid] = 0;
     s_cpu_sel[tid] = 0;
-    if (tid == 0) { s_cold_tot = 0; s_gpu_cold_cnt = 0; s_cpu_taken = 0; }
+    if (tid == 0) { s_cold_tot = 0; s_gpu_cold_cnt = 0; s_cpu_taken = 0; s_hot_taken = 0; }
 
     if (wid < B) {
         const float* row = logits + (size_t)wid * NUM_EXPERTS;
@@ -2551,7 +2590,20 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_hybrid_iq(
         }
     }
     __syncthreads();
-    bool route_gpu = is_hot;
+    // Optional hot-VRAM expert offload to the idle CPU AVX-512 pool: pick the
+    // smallest-token hot experts so CPU work stays cheap while GPU skips whole
+    // expert weight decodes. Skipped on layer 1 (raw IQ1_M CPU path is slow).
+    if (cpu_hot_target > 0 && layer_id != 1) {
+        #pragma unroll
+        for (int cc = 1; cc <= 8; ++cc) {
+            if (c_all == cc && is_hot) {
+                int r = atomicAdd(&s_hot_taken, 1);
+                if (r < cpu_hot_target) s_cpu_sel[tid] = 1;
+            }
+            __syncthreads();
+        }
+    }
+    bool route_gpu = is_hot && (s_cpu_sel[tid] == 0);
     bool is_gpu_staged = false;
     const uint8_t* eptr = orig_exp_ptrs[tid];
     if (c_all > 0 && !is_hot) {

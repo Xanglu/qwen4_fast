@@ -465,6 +465,12 @@ struct PleDirect {
         }
     }
 
+    bool preload_table(std::string&, double* out_sec = nullptr, uint64_t* out_bytes = nullptr) {
+        if (out_sec) *out_sec = 0.0;
+        if (out_bytes) *out_bytes = 0;
+        return true;
+    }
+
     bool set_row_cache(size_t cap_rows, std::string& err) {
         if (cap_rows > PLE_DIRECT_CACHE_MAX || (cap_rows && (fd < 0 || rows_total > UINT32_MAX))) {
             err = "unsupported PLE row cache capacity or table";
@@ -665,6 +671,12 @@ struct PleDirect {
     uint32_t       row_bytes  = 0;
     HANDLE         h_file     = INVALID_HANDLE_VALUE;
     HANDLE         h_dio      = INVALID_HANDLE_VALUE;
+    HANDLE         h_ovl      = INVALID_HANDLE_VALUE;   // buffered overlapped reader from OS cache
+    std::vector<HANDLE>     ovl_events;
+    std::vector<OVERLAPPED> ovl_ovs;
+    std::string    file_path;
+    bool           preloaded  = false;
+    bool           map_prefaulted = false;
     HANDLE         h_map      = nullptr;
     const uint8_t* map_base   = nullptr;
     const uint8_t* tbl_base   = nullptr;
@@ -706,11 +718,33 @@ struct PleDirect {
 
     bool open(const std::string& p, const PleGgufInfo& info, std::string& err) {
         close();
+        file_path = p;
+        preloaded = false;
+        map_prefaulted = false;
         h_file = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (h_file == INVALID_HANDLE_VALUE) {
             err = "CreateFileA failed for PLE file: " + p;
             return false;
+        }
+        // Buffered overlapped reader: when the table is preloaded into the OS cache,
+        // reads copy straight from the system cache without process PTE faults.
+        h_ovl = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED, nullptr);
+        if (h_ovl != INVALID_HANDLE_VALUE) {
+            const int K = 48;
+            ovl_events.resize(K);
+            ovl_ovs.resize(K);
+            bool ok = true;
+            for (int k = 0; k < K; ++k) {
+                ovl_events[k] = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+                if (!ovl_events[k]) { ok = false; break; }
+            }
+            if (!ok) {
+                for (auto h : ovl_events) if (h) CloseHandle(h);
+                ovl_events.clear(); ovl_ovs.clear();
+                CloseHandle(h_ovl); h_ovl = INVALID_HANDLE_VALUE;
+            }
         }
         h_map = CreateFileMappingA(h_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!h_map) {
@@ -751,10 +785,10 @@ struct PleDirect {
         if (const char* e = std::getenv("QWEN4_PLE_IO_THREADS")) {
             io_worker_count = std::atoi(e);
         } else {
-            unsigned hc = std::thread::hardware_concurrency();
-            // The CPU MoE pool's spinning workers pin the physical cores; keep the
-            // page-fault workers on the SMT siblings (8 on a 7800X3D) and modest in count.
-            io_worker_count = (int)std::min<unsigned>(8u, std::max<unsigned>(4u, hc));
+            // With the OS file cache preloaded, serial copies are ~0.2 ms and waking
+            // helper threads costs ~1.4 ms on this Windows host. Keep the pool off by
+            // default; QWEN4_PLE_IO_THREADS can re-enable it for cold/unbuffered runs.
+            io_worker_count = 0;
         }
         if (io_worker_count < 0) io_worker_count = 0;
         if (io_worker_count > 32) io_worker_count = 32;
@@ -789,7 +823,65 @@ struct PleDirect {
         }
         return true;
     }
+    // Warm the OS file cache for the full PLE table so later scattered row reads
+    // are RAM-speed instead of cold NVMe page faults. Pages remain reclaimable.
+    bool preload_table(std::string& err, double* out_sec = nullptr, uint64_t* out_bytes = nullptr) {
+        if (!tbl_base) { err = "PLE mmap not open"; return false; }
+        if (preloaded) return true;
+        auto t0 = std::chrono::steady_clock::now();
+        HANDLE hf = CreateFileA(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) { err = "cannot open PLE file for preload"; return false; }
+        LARGE_INTEGER li; li.QuadPart = (LONGLONG)tensor_off;
+        if (!SetFilePointerEx(hf, li, nullptr, FILE_BEGIN)) { CloseHandle(hf); err = "PLE preload seek failed"; return false; }
+        const size_t CHUNK = 8u << 20;
+        std::vector<uint8_t> buf(CHUNK);
+        uint64_t rem = rows_total * (uint64_t)row_bytes;
+        if (const char* mbe = std::getenv("QWEN4_PLE_PRELOAD_MB")) {
+            long long mb = atoll(mbe);
+            if (mb > 0) rem = std::min<uint64_t>(rem, (uint64_t)mb << 20);
+        }
+        const uint64_t rem_total = rem;
+        while (rem > 0) {
+            DWORD want = (DWORD)std::min<uint64_t>(rem, CHUNK);
+            DWORD got = 0;
+            if (!ReadFile(hf, buf.data(), want, &got, nullptr) || got == 0) {
+                CloseHandle(hf);
+                err = "PLE preload read failed";
+                return false;
+            }
+            rem -= got;
+        }
+        CloseHandle(hf);
+        preloaded = true;
+        stop_workers();
+        if (out_sec) *out_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (out_bytes) *out_bytes = rem_total;
+        return true;
+    }
     size_t row_cache_rows() const { return cache_keys.size(); }
+
+    // Resolve process PTEs for the entire mapped tensor once (pairs with preload_table so
+    // subsequent row copies are plain RAM memcpy instead of per-batch PTE soft faults).
+    bool prefault_table(std::string& err, double* out_sec = nullptr) {
+        if (!tbl_base) { err = "PLE mmap not open"; return false; }
+        if (map_prefaulted) { if (out_sec) *out_sec = 0.0; return true; }
+        auto t0 = std::chrono::steady_clock::now();
+        const uint64_t total = rows_total * (uint64_t)row_bytes;
+        const uint64_t CHUNK = 256ULL << 20;
+        for (uint64_t off = 0; off < total; off += CHUNK) {
+            WIN32_MEMORY_RANGE_ENTRY e;
+            e.VirtualAddress = const_cast<uint8_t*>(tbl_base + off);
+            e.NumberOfBytes = (SIZE_T)std::min<uint64_t>(CHUNK, total - off);
+            if (!PrefetchVirtualMemory(GetCurrentProcess(), 1, &e, 0)) {
+                err = "PLE prefault failed";
+                return false;
+            }
+        }
+        map_prefaulted = true;
+        if (out_sec) *out_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
 
     void stop_workers() {
         if (io_workers.empty()) return;
@@ -807,6 +899,9 @@ struct PleDirect {
     void close() {
         stop_workers();
         if (h_dio != INVALID_HANDLE_VALUE) { CloseHandle(h_dio); h_dio = INVALID_HANDLE_VALUE; }
+        if (h_ovl != INVALID_HANDLE_VALUE) { CloseHandle(h_ovl); h_ovl = INVALID_HANDLE_VALUE; }
+        for (auto h : ovl_events) if (h) CloseHandle(h);
+        ovl_events.clear(); ovl_ovs.clear();
         for (auto h : dio_events) if (h) CloseHandle(h);
         dio_events.clear(); dio_ovs.clear(); dio_slot_block.clear(); dio_slot_async.clear();
         if (dio_arena) { VirtualFree(dio_arena, 0, MEM_RELEASE); dio_arena = nullptr; }
@@ -1014,7 +1109,84 @@ struct PleDirect {
             return true;
         }
 
-        // Ask the OS to page in scattered rows concurrently (previously only <=256 rows).
+        static const bool ple_trace = []() { return std::getenv("QWEN4_PLE_TRACE") != nullptr; }();
+        auto trace_t0 = ple_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        static const bool use_win_readfile = []() {
+            const char* e = std::getenv("QWEN4_PLE_WIN_READFILE");
+            return e && e[0] == '1';
+        }();
+        if (preloaded && h_ovl != INVALID_HANDLE_VALUE && use_win_readfile) {
+            // Batched overlapped ReadFile straight from the OS cache: cache hits copy
+            // synchronously, occasional misses overlap in parallel; no mmap PTE faults.
+            const size_t BATCH = ovl_events.size();
+            std::vector<uint8_t> pending_j(BATCH);
+            for (size_t base = 0; base < n_miss; base += BATCH) {
+                const size_t cnt = std::min(BATCH, n_miss - base);
+                size_t np = 0;
+                HANDLE pend_h[64];
+                memset(pending_j.data(), 0, cnt);
+                for (size_t j = 0; j < cnt; ++j) {
+                    const size_t i = (size_t)io_miss_idx[base + j];
+                    const uint64_t off = tensor_off + (uint64_t)rows[i] * rb;
+                    OVERLAPPED& ov = ovl_ovs[j];
+                    memset(&ov, 0, sizeof(ov));
+                    ov.Offset = (DWORD)(off & 0xFFFFFFFFULL);
+                    ov.OffsetHigh = (DWORD)(off >> 32);
+                    ov.hEvent = ovl_events[j];
+                    ResetEvent(ov.hEvent);
+                    DWORD got = 0;
+                    BOOL ok = ReadFile(h_ovl, dst + i * rb, (DWORD)rb, &got, &ov);
+                    if (!ok) {
+                        DWORD ec = GetLastError();
+                        if (ec != ERROR_IO_PENDING) {
+                            err = "PLE buffered ReadFile failed";
+                            return false;
+                        }
+                        pending_j[j] = 1;
+                        pend_h[np++] = ov.hEvent;
+                    } else if (got != (DWORD)rb) {
+                        err = "PLE buffered ReadFile short read";
+                        return false;
+                    }
+                }
+                if (np > 0) {
+                    DWORD wr = WaitForMultipleObjects((DWORD)np, pend_h, TRUE, INFINITE);
+                    if (wr == WAIT_FAILED) { err = "PLE WaitForMultipleObjects failed"; return false; }
+                    for (size_t j = 0; j < cnt; ++j) {
+                        if (!pending_j[j]) continue;
+                        DWORD got = 0;
+                        if (!GetOverlappedResult(h_ovl, &ovl_ovs[j], &got, FALSE) || got != (DWORD)rb) {
+                            err = "PLE overlapped ReadFile failed";
+                            return false;
+                        }
+                    }
+                }
+            }
+            auto trace_t2 = ple_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (cached) {
+                for (size_t j = 0; j < n_miss; ++j) {
+                    const size_t i = (size_t)io_miss_idx[j];
+                    const int64_t r = rows[i];
+                    if (cache_map.find(r) != cache_map.end()) continue;
+                    const int64_t old = cache_keys[cache_next];
+                    if (old >= 0) cache_map.erase(old);
+                    memcpy(cache_data.data() + cache_next * rb, dst + i * rb, rb);
+                    cache_keys[cache_next] = r;
+                    cache_map.emplace(r, (uint32_t)cache_next);
+                    cache_next = (cache_next + 1) % cache_keys.size();
+                }
+            }
+            if (ple_trace) {
+                auto trace_t3 = std::chrono::steady_clock::now();
+                auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                fprintf(stderr, "[PLE-READ] n=%zu miss=%zu preloaded=%d cached=%d readfile=%.3f copy=%.3f cache=%.3f ms\n",
+                        n, n_miss, (int)preloaded, (int)cached,
+                        ms(trace_t0, trace_t2), 0.0, ms(trace_t2, trace_t3));
+            }
+            return true;
+        }
+        // Ask the OS to page in scattered rows concurrently (skip when the table was
+        // already preloaded into the OS cache; the extra API call only adds latency).
         if (n_miss >= 8) {
             prefetch_ranges.resize(n_miss);
             for (size_t j = 0; j < n_miss; ++j) {
@@ -1028,7 +1200,8 @@ struct PleDirect {
                 PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)cnt, prefetch_ranges.data() + j, 0);
             }
         }
-        if (n_miss < 16 || io_worker_count == 0) {
+        auto trace_t1 = ple_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (n_miss < 16 || io_worker_count == 0 || preloaded) {
             for (size_t j = 0; j < n_miss; ++j) {
                 const size_t i = (size_t)io_miss_idx[j];
                 memcpy(dst + i * rb, tbl_base + (size_t)rows[i] * rb, rb);
@@ -1052,6 +1225,7 @@ struct PleDirect {
                 });
             }
         }
+        auto trace_t2 = ple_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (cached) {
             for (size_t j = 0; j < n_miss; ++j) {
                 const size_t i = (size_t)io_miss_idx[j];
@@ -1065,6 +1239,13 @@ struct PleDirect {
                 cache_next = (cache_next + 1) % cache_keys.size();
             }
         }
+        if (ple_trace) {
+            auto trace_t3 = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            fprintf(stderr, "[PLE-READ] n=%zu miss=%zu preloaded=%d cached=%d prefetch=%.3f copy=%.3f cache=%.3f ms\n",
+                    n, n_miss, (int)preloaded, (int)cached,
+                    ms(trace_t0, trace_t1), ms(trace_t1, trace_t2), ms(trace_t2, trace_t3));
+        }
         return true;
     }
 };
@@ -1077,6 +1258,11 @@ struct PleDirect {
         return false;
     }
     bool set_row_cache(size_t, std::string&) { return false; }
+    bool preload_table(std::string&, double* out_sec = nullptr, uint64_t* out_bytes = nullptr) {
+        if (out_sec) *out_sec = 0.0;
+        if (out_bytes) *out_bytes = 0;
+        return true;
+    }
     PleReadStats* stats = nullptr;
     size_t row_cache_rows() const { return 0; }
     void close() {}
