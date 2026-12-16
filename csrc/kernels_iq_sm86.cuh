@@ -1640,6 +1640,76 @@ __global__ void __launch_bounds__(256) k_hc_mix_finalize_q8(
     }
 }
 
+// Prefill variant: reads FP16 HC-up output directly (round-to-bf16 in registers,
+// bit-identical to the old half->bf16 inplace pass) and skips the extra global round-trip.
+__global__ void __launch_bounds__(256) k_hc_mix_finalize_q8_f16(
+    const __nv_bfloat16* __restrict__ normed, // [B, 8192]
+    const half* __restrict__ up_out,          // [B, 8192] FP16
+    __nv_bfloat16* __restrict__ mixed_out,    // [B, 2048]
+    block_q8_1* __restrict__ mixed_q8         // [B, 64]
+) {
+    int b = blockIdx.x;
+    int tid = blockIdx.y * blockDim.x + threadIdx.x;
+    float acc[8] = {0,0,0,0,0,0,0,0};
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        uint4 nv = reinterpret_cast<const uint4*>(normed + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid];
+        uint4 uv = reinterpret_cast<const uint4*>(up_out + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid];
+        const __nv_bfloat162* n2 = reinterpret_cast<const __nv_bfloat162*>(&nv);
+        const half2* u2 = reinterpret_cast<const half2*>(&uv);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float2 fn0 = __bfloat1622float2(n2[2*j+0]);
+            float2 fn1 = __bfloat1622float2(n2[2*j+1]);
+            float2 fu0 = __half22float2(u2[2*j+0]);
+            float2 fu1 = __half22float2(u2[2*j+1]);
+            __nv_bfloat162 r0 = __floats2bfloat162_rn(fu0.x, fu0.y);
+            __nv_bfloat162 r1 = __floats2bfloat162_rn(fu1.x, fu1.y);
+            float2 ur0 = __bfloat1622float2(r0);
+            float2 ur1 = __bfloat1622float2(r1);
+            int k = j * 4;
+            acc[k+0] = fmaf(sigmoid_f32(ur0.x), fn0.x, acc[k+0]);
+            acc[k+1] = fmaf(sigmoid_f32(ur0.y), fn0.y, acc[k+1]);
+            acc[k+2] = fmaf(sigmoid_f32(ur1.x), fn1.x, acc[k+2]);
+            acc[k+3] = fmaf(sigmoid_f32(ur1.y), fn1.y, acc[k+3]);
+        }
+    }
+    uint4 ov;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+    float yf[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        o2[j] = __floats2bfloat162_rn(acc[2*j] * 0.25f, acc[2*j+1] * 0.25f);
+        float2 qr = __bfloat1622float2(o2[j]);
+        yf[2*j] = qr.x; yf[2*j+1] = qr.y;
+    }
+    reinterpret_cast<uint4*>(mixed_out + (size_t)b * HIDDEN_SIZE)[tid] = ov;
+
+    if (mixed_q8 != nullptr) {
+        float amax = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(yf[j]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+        float d = amax * (1.0f / 127.0f);
+        float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int sum_q = 0, sub = tid & 3, blk = tid >> 2;
+        block_q8_1* dst = mixed_q8 + (size_t)b * 64 + blk;
+        alignas(4) int8_t q8[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int q = max(-127, min(127, __float2int_rn(yf[j] * inv_d)));
+            q8[j] = (int8_t)q; sum_q += q;
+        }
+        int* dq = reinterpret_cast<int*>(dst->qs + sub * 8);
+        const int* sq8 = reinterpret_cast<const int*>(q8);
+        dq[0] = sq8[0]; dq[1] = sq8[1];
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 1);
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);
+        if (sub == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    }
+}
+
 // FUSED HC Combine (+ optional deterministic MoE[8]+Shared merge + optional --cvec projection!)
 //       + Next-Stage Direct Grouped RMSNorm + inline Q8_1 quantization!
 // Grid: (B, 4), Block: (256)

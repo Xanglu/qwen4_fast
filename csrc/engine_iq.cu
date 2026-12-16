@@ -2977,6 +2977,32 @@ struct Qwen4IQEngine {
         return false;
     }
 
+    // Prefill HC-up projection: keep FP16 output in d_hc_up (same buffer size) so the
+    // fused mix kernel can consume half directly without a bf16 round-trip.
+    void matmul_hc_up_f16(const GMat& W, int B) {
+        size_t n_a = (size_t)B * W.K;
+        k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, stream>>>(d_hc_down, d_pf_A_f16, n_a);
+        int n_tiles = (W.N + 15) >> 4;
+        int total_w = n_tiles * (W.K >> 5);
+        half* W_h = reinterpret_cast<half*>(d_pf_W_bf16);
+        #define CALL_DQ_HCUP_16(GT) k_dequant_s8tc_to_half<GT><<<(total_w + 3) / 4, 128, 0, stream>>>(W.ptr, W_h, W.N, W.K)
+        DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_HCUP_16);
+        #undef CALL_DQ_HCUP_16
+        half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
+        half* Y_h = reinterpret_cast<half*>(d_hc_up);
+        CUBLAS_CHECK(cublasGemmEx(
+            cublas_h,
+            CUBLAS_OP_T, CUBLAS_OP_N,
+            W.N, B, W.K,
+            &al16,
+            W_h,        CUDA_R_16F, W.K,
+            d_pf_A_f16, CUDA_R_16F, W.K,
+            &be16,
+            Y_h,        CUDA_R_16F, W.N,
+            CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+        ));
+    }
+
     void forward_target_body(int B, bool is_verify, bool use_sparse, const int* pos_ptr, int pos_imm, bool run_lm_head, bool use_tree_spec = false,
                              std::future<void>* ple_fill = nullptr, int l_begin = 0, int l_end = -1) {
         if (l_end < 0) l_end = NUM_LAYERS;
@@ -3041,6 +3067,10 @@ struct Qwen4IQEngine {
                 #undef CALL_HC_UM_1
                 #undef CALL_HC_UM_2
                 #undef CALL_HC_UM_4
+            } else if (!exact_path && W_up.is_s8tc && W_up.K <= 4096 && d_pf_A_f16 != nullptr) {
+                matmul_hc_up_f16(W_up, B);
+                if (B <= 32) k_hc_mix_finalize_q8_f16<<<dim3(B, 4), 64, 0, stream>>>(d_normed, reinterpret_cast<const half*>(d_hc_up), d_mixed, q8_out);
+                else         k_hc_mix_finalize_q8_f16<<<B, 256, 0, stream>>>(d_normed, reinterpret_cast<const half*>(d_hc_up), d_mixed, q8_out);
             } else {
                 matmul_iq(W_up, d_hc_down, need_dense_q8 ? d_q8_256 : nullptr, d_hc_up, B, false, false, exact_path);
                 if (B <= 32) k_hc_mix_finalize_q8<<<dim3(B, 4), 64, 0, stream>>>(d_normed, d_hc_up, d_mixed, q8_out);
