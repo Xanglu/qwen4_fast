@@ -1,0 +1,34 @@
+[qwen4_fast_iq] INT4 KV host offload: 1.41 GiB pinned RAM, 16384-token INT8 VRAM prefix (170.0 MiB)
+HybridPrefixCache initialized: 8 slots x 73.0 MiB = 583.7 MiB pinned RAM
+[qwen4_fast_iq] PLE table preloaded into OS RAM cache: 10.73 GiB in 3.65s (wall 3.65s)
+[qwen4_fast_iq] KV prefill stage: 32768 tokens (18.0 MiB VRAM, ctx=18432)
+[PROF-PREFILL] total=6549.38 ms gdn_conv=95.2 start=9.7 qsa_gemms=238.8 ple=57.6 qsa_out=72.7 gdn_gemm_in=29.9 gdn_wy_state=236.4 hc_attn_down=141.2 moe_prep=0.1 hc_attn_up=134.9 pre_attn=9.6 gdn_qkvz=777.0 reduce8=2.1 gdn_wy_prep=311.0 gdn_wy=1.0 gdn_norm=63.6 gdn_out=251.9 attn=0.9 moe_prep_wait=1.9 hc_combine=163.5 hc_ffn_down=138.9 moe_pre_wait=28.5 hc_in=173.9 moe_post_comp=49.3 moe_router_gemm=51.5 moe_router=28.1 moe=1882.3 ffn=302.3 moe_post_wait=0.1 qsa_qkv=60.0 qsa_idx_topk=131.7 qsa_attn=1048.9 qsa_stage2=41.9 lm=1.1 chunk_tail=0.0 host_gap=12.0 | prep_sync=176.3 prep_build=0.5 prep_stage=2.1
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.77 / 8.00 GiB
+GPU: NVIDIA GeForce RTX 3070 (sm_86, 46 SMs, 8.00 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.68 GiB s8tc_packed + compact DF2-Q4 LM) in 1.07s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+PLE IQ4_NL table (10.73 GiB on disk) via Windows unpinned mmap: staging 2.2 MiB/batch, 0.00 GiB pinned RAM (0.00s)
+Experts resident: 2810/10240 (27.4% VRAM = 3.09 GiB, Hybrid-CPU+DMA RAM = 11.28 GiB, profile=yes, AVX2+AdaptCache) loaded in 8.44s
+Wave 9 Hybrid Offload ON: 8 CPU threads (AVX2+FMA exact-INT8) + 2810-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+Ready! max_seq=262144 (INT4 KV, QSA-Top2048 INT8-TC) | VRAM used: 7.43 / 8.00 GiB (0.57 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=160000, Lattice-DDTree ON)!
+=== PROMPT_IDX 0 (26000 tokens) ===
+[HYBRID] 8 tokens | 159.3 tok/s | avg_accept=8.000 | prefill=3951.8 tok/s (ttft=6.579s) | first 16 ids: 271 727 1817 36040 74830 11 3136 20759
+ALL_DFLASH2_IDS:271,727,1817,36040,74830,11,3136,20759
+[PROF-PREFILL] total=961.94 ms gdn_conv=12.3 start=1.4 qsa_gemms=36.3 ple=8.2 qsa_out=9.2 gdn_gemm_in=4.2 gdn_wy_state=32.1 hc_attn_down=18.0 moe_prep=0.0 hc_attn_up=21.5 pre_attn=1.8 gdn_qkvz=107.7 reduce8=0.6 gdn_wy_prep=41.0 gdn_wy=0.2 gdn_norm=7.6 gdn_out=34.9 attn=0.1 moe_prep_wait=0.2 hc_combine=26.4 hc_ffn_down=17.8 moe_pre_wait=6.3 hc_in=18.3 moe_post_comp=3.7 moe_router_gemm=7.3 moe_router=3.7 moe=252.6 ffn=38.5 moe_post_wait=0.0 qsa_qkv=15.2 qsa_idx_topk=21.6 qsa_attn=199.3 qsa_stage2=5.3 lm=1.1 chunk_tail=0.0 host_gap=7.5 | prep_sync=24.7 prep_build=0.0 prep_stage=0.3
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.77 / 8.00 GiB
+=== PROMPT_IDX 1 (28048 tokens) ===
+[HYBRID] 8 tokens | 188.9 tok/s | avg_accept=8.000 | prefill=3475.7 tok/s (ttft=0.999s) | first 16 ids: 427 303 7189 25 198 285 2702 1373
+ALL_DFLASH2_IDS:427,303,7189,25,198,285,2702,1373
+[qwen4_fast_iq] KV prefill stage: 65536 tokens (36.0 MiB VRAM, ctx=34816)
+[PROF-PREFILL] total=8222.89 ms gdn_conv=116.8 start=10.5 qsa_gemms=273.7 ple=67.4 qsa_out=89.5 gdn_gemm_in=32.3 gdn_wy_state=292.1 hc_attn_down=179.8 moe_prep=0.1 hc_attn_up=175.2 pre_attn=12.9 gdn_qkvz=884.2 reduce8=2.5 gdn_wy_prep=328.8 gdn_wy=0.7 gdn_norm=69.1 gdn_out=287.0 attn=0.9 moe_prep_wait=1.6 hc_combine=210.4 hc_ffn_down=159.9 moe_pre_wait=66.3 hc_in=179.4 moe_post_comp=26.5 moe_router_gemm=54.9 moe_router=29.6 moe=2022.6 ffn=367.1 moe_post_wait=0.1 qsa_qkv=101.4 qsa_idx_topk=268.7 qsa_attn=1852.7 qsa_stage2=45.3 lm=2.2 chunk_tail=0.0 host_gap=10.8 | prep_sync=203.2 prep_build=0.0 prep_stage=2.3
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.75 / 8.00 GiB
+=== PROMPT_IDX 2 (55000 tokens) ===
+[HYBRID] 8 tokens | 80.8 tok/s | avg_accept=8.000 | prefill=3683.3 tok/s (ttft=8.260s) | first 16 ids: 1817 36040 74830 11 3136 20759 28 17
+ALL_DFLASH2_IDS:1817,36040,74830,11,3136,20759,28,17
+[PROF-PREFILL] total=1097.90 ms gdn_conv=14.9 start=1.4 qsa_gemms=30.0 ple=8.4 qsa_out=12.9 gdn_gemm_in=3.8 gdn_wy_state=36.3 hc_attn_down=19.8 moe_prep=0.0 hc_attn_up=21.1 pre_attn=0.9 gdn_qkvz=118.5 reduce8=0.3 gdn_wy_prep=42.2 gdn_wy=0.1 gdn_norm=8.1 gdn_out=38.4 attn=0.1 moe_prep_wait=0.1 hc_combine=24.2 hc_ffn_down=19.9 moe_pre_wait=8.2 hc_in=22.1 moe_post_comp=3.4 moe_router_gemm=7.4 moe_router=4.7 moe=277.8 ffn=53.0 moe_post_wait=0.0 qsa_qkv=12.5 qsa_idx_topk=50.4 qsa_attn=242.1 qsa_stage2=6.0 lm=1.1 chunk_tail=0.0 host_gap=7.8 | prep_sync=25.5 prep_build=0.0 prep_stage=0.3
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.76 / 8.00 GiB
+=== PROMPT_IDX 3 (57048 tokens) ===
+[HYBRID] 8 tokens | 228.7 tok/s | avg_accept=8.000 | prefill=3393.7 tok/s (ttft=1.120s) | first 16 ids: 427 303 7189 25 198 285 2702 1373
+ALL_DFLASH2_IDS:427,303,7189,25,198,285,2702,1373

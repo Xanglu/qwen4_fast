@@ -324,3 +324,26 @@ python3 tools/eval_quality_suite.py --base-url http://127.0.0.1:8080/v1 \
 python3 tools/eval_kld.py compare --meta benchmarks/quality/kld_v2.meta.json \
   --ref bf16_ref.q4lg --cand quant_cand.q4lg --out kld_out.json
 ```
+
+---
+
+## 10. RTX 3070 8 GB Windows — OpenCode Long-Context Agentic Workload (Dec 16, 2026)
+
+> **Receipt**: [`benchmarks/rtx3070_opencode_longctx_20261216/SUMMARY.md`](../benchmarks/rtx3070_opencode_longctx_20261216/SUMMARY.md) — full `server.err.log`, `requests.json`, `summary.json`, `telemetry.json`, plus same-build isolated reference logs.
+> **Config**: `qwen4_fast_iq` (`IQ3_XXS`, `--max-seq 262144 --kv int4 --mode hybrid --thinking-budget 2048`, prefix-cache 4 slots) on `1x RTX 3070 8 GB`, Windows, Ryzen 7 7800X3D; real OpenCode desktop agent traffic through `tools/serve.py` (streaming + tool schemas).
+
+30 agent turns (after the 48-token startup turn): prompt context `7,438 → 112,042` tokens (median `55,426`), `28` `tool_calls`, `2` `stop`.
+
+| Metric | Measured |
+|---|---:|
+| Prefix-cache reused tokens | `1,566,720` (**91.90%**) |
+| Fresh prefilled tokens | `138,089` (`4,603.0` mean / turn) |
+| Fresh prefill throughput | median **`1,205.5 tok/s`** (`1,119–1,419` typical long turns); weighted **`1,364.0 tok/s`**; max `3,381` |
+| Decode throughput | median **`125.1 tok/s`**; weighted **`126.6 tok/s`**; range `93.9–176.7` |
+| `avg_accept` | median `3.14x` (`2.26–4.56x`) |
+| Same-build isolated 4K prefill | `4,618.1 tok/s` (`ttft=0.880 s`) |
+| Same-build isolated short decode | `157.2 tok/s` (128 tok) / `171.4 tok/s` (512 tok) |
+
+**Note:** isolated short-prompt prefill (`~4.6–5.9K tok/s`) and clean short decode (`~227 tok/s`) do not describe long-context agent sessions; real `18K–112K` turns sustain **~1.1–1.4K tok/s** fresh prefill and **~94–177 tok/s** decode while prefix caching skips ~92% of repeated context. Repeatable synthetic harness: `tools/bench_opencode_workload.py` (target `benchmarks/rtx3070_opencode_longctx_20261216/`).
+
+**Post-optimization (KV prefill staging, Dec 16, 2026):** staging each QSA layer's host-spilled INT4 KV slice `[kv_vram_cap, chunk_end)` into a reusable VRAM buffer lifted the repeatable cached-prefix + 2K-suffix shape from `1600.4 -> 3475.7 tok/s` (26K prefix) and `1350.1 -> 3393.7 tok/s` (55K prefix) with identical suffix token IDs (`qsa_attn` 1241.5→199.3 ms on the 26K suffix profile). The 5-turn server harness (`6.8K->96.3K` prompt) measured **`3427.4 tok/s` weighted fresh prefill** (`3267–3865 tok/s`, all >3K); Gate A parity is **0-diff PASS** on `std_short` 128 and edge lengths `65,67,100,156,333,16501` across `nospec == dflash2 == hybrid`. Receipts: [`benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv`](../benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv).

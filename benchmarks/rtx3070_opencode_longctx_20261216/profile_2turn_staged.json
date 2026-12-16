@@ -1,0 +1,101 @@
+{
+  "prefixes": [
+    26000,
+    55000
+  ],
+  "suffix": 2048,
+  "wall_s": 33.90142059326172,
+  "rc": 0,
+  "pairs": [
+    {
+      "prefix_tokens": 26000,
+      "suffix_tokens": 2048,
+      "fill_prompt": {
+        "prompt": 0,
+        "tokens": 26000,
+        "gen_tokens": 8,
+        "decode_tps": 158.9,
+        "prefill_tps": 3952.6,
+        "ttft_s": 6.578,
+        "first_ids": [
+          "271",
+          "727",
+          "1817",
+          "36040",
+          "74830",
+          "11",
+          "3136",
+          "20759"
+        ],
+        "line": "[HYBRID] 8 tokens | 158.9 tok/s | avg_accept=8.000 | prefill=3952.6 tok/s (ttft=6.578s) | first 16 ids: 271 727 1817 36040 74830 11 3136 20759",
+        "prof_prefill": "[PROF-PREFILL] total=963.21 ms gdn_conv=13.9 start=1.4 qsa_gemms=31.8 ple=7.8 qsa_out=9.3 gdn_gemm_in=5.1 gdn_wy_state=32.9 hc_attn_down=20.2 moe_prep=0.0 hc_attn_up=19.4 pre_attn=0.9 gdn_qkvz=112.2 reduce8=0.3 gdn_wy_prep=44.1 gdn_wy=0.2 gdn_norm=8.0 gdn_out=32.7 attn=0.2 moe_prep_wait=0.2 hc_combine=25.8 hc_ffn_down=17.4 moe_pre_wait=7.5 hc_in=20.3 moe_post_comp=4.3 moe_router_gemm=8.1 moe_router=3.2 moe=250.0 ffn=38.0 moe_post_wait=0.0 qsa_qkv=12.2 qsa_idx_topk=23.0 qsa_attn=199.0 qsa_stage2=6.1 lm=1.1 chunk_tail=0.0 host_gap=6.9 | prep_sync=22.0 prep_build=0.0 prep_stage=0.3"
+      },
+      "suffix_prompt": {
+        "prompt": 1,
+        "tokens": 28048,
+        "gen_tokens": 8,
+        "decode_tps": 191.5,
+        "prefill_tps": 3468.6,
+        "ttft_s": 1.001,
+        "first_ids": [
+          "427",
+          "303",
+          "7189",
+          "25",
+          "198",
+          "285",
+          "2702",
+          "1373"
+        ],
+        "line": "[HYBRID] 8 tokens | 191.5 tok/s | avg_accept=8.000 | prefill=3468.6 tok/s (ttft=1.001s) | first 16 ids: 427 303 7189 25 198 285 2702 1373",
+        "prof_prefill": "[PROF-PREFILL] total=8154.40 ms gdn_conv=109.8 start=10.5 qsa_gemms=268.9 ple=67.0 qsa_out=90.4 gdn_gemm_in=31.3 gdn_wy_state=288.7 hc_attn_down=183.6 moe_prep=0.1 hc_attn_up=166.9 pre_attn=13.0 gdn_qkvz=898.7 reduce8=2.4 gdn_wy_prep=331.8 gdn_wy=0.7 gdn_norm=79.3 gdn_out=273.7 attn=1.0 moe_prep_wait=1.2 hc_combine=202.3 hc_ffn_down=156.9 moe_pre_wait=70.0 hc_in=184.3 moe_post_comp=23.3 moe_router_gemm=53.5 moe_router=31.1 moe=2016.3 ffn=361.5 moe_post_wait=0.1 qsa_qkv=101.5 qsa_idx_topk=261.1 qsa_attn=1821.1 qsa_stage2=40.4 lm=1.2 chunk_tail=0.0 host_gap=10.8 | prep_sync=203.9 prep_build=0.0 prep_stage=2.3",
+        "log_extra": [
+          "[qwen4_fast_iq] KV prefill stage: 65536 tokens (36.0 MiB VRAM, ctx=34816)"
+        ]
+      }
+    },
+    {
+      "prefix_tokens": 55000,
+      "suffix_tokens": 2048,
+      "fill_prompt": {
+        "prompt": 2,
+        "tokens": 55000,
+        "gen_tokens": 8,
+        "decode_tps": 203.4,
+        "prefill_tps": 3713.8,
+        "ttft_s": 8.192,
+        "first_ids": [
+          "1817",
+          "36040",
+          "74830",
+          "11",
+          "3136",
+          "20759",
+          "28",
+          "17"
+        ],
+        "line": "[HYBRID] 8 tokens | 203.4 tok/s | avg_accept=8.000 | prefill=3713.8 tok/s (ttft=8.192s) | first 16 ids: 1817 36040 74830 11 3136 20759 28 17",
+        "prof_prefill": "[PROF-PREFILL] total=1070.69 ms gdn_conv=16.7 start=1.5 qsa_gemms=31.4 ple=8.5 qsa_out=11.3 gdn_gemm_in=3.1 gdn_wy_state=37.7 hc_attn_down=21.8 moe_prep=0.0 hc_attn_up=23.4 pre_attn=0.9 gdn_qkvz=116.1 reduce8=0.3 gdn_wy_prep=37.8 gdn_wy=0.1 gdn_norm=8.5 gdn_out=39.2 attn=0.1 moe_prep_wait=0.0 hc_combine=24.2 hc_ffn_down=18.8 moe_pre_wait=8.0 hc_in=23.6 moe_post_comp=3.6 moe_router_gemm=7.0 moe_router=5.5 moe=267.9 ffn=44.9 moe_post_wait=0.0 qsa_qkv=13.9 qsa_idx_topk=46.4 qsa_attn=235.2 qsa_stage2=5.1 lm=1.1 chunk_tail=0.0 host_gap=7.0 | prep_sync=25.4 prep_build=0.0 prep_stage=0.2"
+      },
+      "suffix_prompt": {
+        "prompt": 3,
+        "tokens": 57048,
+        "gen_tokens": 8,
+        "decode_tps": 234.0,
+        "prefill_tps": 3479.8,
+        "ttft_s": 1.092,
+        "first_ids": [
+          "427",
+          "303",
+          "7189",
+          "25",
+          "198",
+          "285",
+          "2702",
+          "1373"
+        ],
+        "line": "[HYBRID] 8 tokens | 234.0 tok/s | avg_accept=8.000 | prefill=3479.8 tok/s (ttft=1.092s) | first 16 ids: 427 303 7189 25 198 285 2702 1373"
+      }
+    }
+  ]
+}

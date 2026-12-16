@@ -1185,6 +1185,77 @@ struct PleDirect {
             }
             return true;
         }
+        // Large prefill batches: page-in and copy the scattered rows with a few
+        // short-lived host threads (Windows PrefetchVirtualMemory calls are slow
+        // serially: ~29 ms for 65k PLE rows vs ~6 ms with 6 threads).
+        if (preloaded && n_miss >= 1024) {
+            auto t0 = ple_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const int NT = 6;
+            const size_t per = (n_miss + NT - 1) / (size_t)NT;
+            {
+                std::vector<std::thread> pf;
+                pf.reserve(NT);
+                for (int t = 0; t < NT; ++t) {
+                    size_t j0 = (size_t)t * per;
+                    size_t j1 = std::min(n_miss, j0 + per);
+                    if (j0 >= j1) continue;
+                    pf.emplace_back([&, j0, j1]() {
+                        std::vector<WIN32_MEMORY_RANGE_ENTRY> rng(2048);
+                        for (size_t j = j0; j < j1; ) {
+                            size_t cnt = std::min<size_t>(2048, j1 - j);
+                            for (size_t q = 0; q < cnt; ++q) {
+                                size_t i = (size_t)io_miss_idx[j + q];
+                                rng[q].VirtualAddress = const_cast<uint8_t*>(tbl_base + (size_t)rows[i] * rb);
+                                rng[q].NumberOfBytes = (SIZE_T)rb;
+                            }
+                            PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR)cnt, rng.data(), 0);
+                            j += cnt;
+                        }
+                    });
+                }
+                for (auto& th : pf) th.join();
+            }
+            auto t1 = ple_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            {
+                std::vector<std::thread> cp;
+                cp.reserve(NT);
+                const uint8_t* base = tbl_base;
+                uint8_t* out = dst;
+                for (int t = 0; t < NT; ++t) {
+                    size_t j0 = (size_t)t * per;
+                    size_t j1 = std::min(n_miss, j0 + per);
+                    if (j0 >= j1) continue;
+                    cp.emplace_back([&, j0, j1, base, out]() {
+                        for (size_t j = j0; j < j1; ++j) {
+                            size_t i = (size_t)io_miss_idx[j];
+                            memcpy(out + i * rb, base + (size_t)rows[i] * rb, rb);
+                        }
+                    });
+                }
+                for (auto& th : cp) th.join();
+            }
+            auto t2 = ple_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (cached) {
+                for (size_t j = 0; j < n_miss; ++j) {
+                    const size_t i = (size_t)io_miss_idx[j];
+                    const int64_t r = rows[i];
+                    if (cache_map.find(r) != cache_map.end()) continue;
+                    const int64_t old = cache_keys[cache_next];
+                    if (old >= 0) cache_map.erase(old);
+                    memcpy(cache_data.data() + cache_next * rb, dst + i * rb, rb);
+                    cache_keys[cache_next] = r;
+                    cache_map.emplace(r, (uint32_t)cache_next);
+                    cache_next = (cache_next + 1) % cache_keys.size();
+                }
+            }
+            if (ple_trace) {
+                auto t3 = std::chrono::steady_clock::now();
+                auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                fprintf(stderr, "[PLE-READ] n=%zu miss=%zu preloaded=%d cached=%d prefetch=%.3f copy=%.3f cache=%.3f ms (mt)\n",
+                        n, n_miss, (int)preloaded, (int)cached, ms(t0, t1), ms(t1, t2), ms(t2, t3));
+            }
+            return true;
+        }
         // Ask the OS to page in scattered rows concurrently (skip when the table was
         // already preloaded into the OS cache; the extra API call only adds latency).
         if (n_miss >= 8) {

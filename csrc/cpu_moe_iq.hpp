@@ -1778,6 +1778,43 @@ struct HybridCpuMoEPool {
                     }
                 }
             }
+        } else if (gtype == GGML_TYPE_IQ1_S) {
+            for (int r = 0; r < 16; ++r) {
+                const uint8_t* rp = base + (size_t)(row0 + r) * row_bytes;
+                for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
+                    const uint8_t* bp = rp + (size_t)kbx * sizeof(block_iq1_s);
+                    half dh; memcpy(&dh, bp, sizeof(half));
+                    const float db = h_fp16_to_f32(dh);
+                    const uint8_t* qs_all = bp + 2;
+                    const uint8_t* qh_all = bp + 34;
+                    for (int sub8 = 0; sub8 < 8; ++sub8) {
+                        uint16_t qh16; memcpy(&qh16, qh_all + sub8 * 2, 2);
+                        const float sc = db * (float)(2 * ((qh16 >> 12) & 7) + 1);
+                        const float delta = (qh16 & 0x8000) ? (-1.0f - 0.125f) : (-1.0f + 0.125f);
+                        uint8_t w[32];
+                        for (int l = 0; l < 4; ++l) {
+                            const int qhl = qh16 >> (3 * l);
+                            uint32_t grid = h_iq1s_grid_gpu[qs_all[sub8 * 4 + l] | ((qhl & 0x07) << 8)];
+                            for (int k = 0; k < 4; ++k) {
+                                uint8_t gb = (uint8_t)((grid >> (8 * k)) & 0xFFu);
+                                w[8 * l + k]     = gb & 0x0Fu;
+                                w[8 * l + 4 + k] = gb >> 4;
+                            }
+                        }
+                        const int blk_k = kbx * 8 + sub8;
+                        for (int t = 0; t < m; ++t) {
+                            const int8_t* xq = x_ptrs[t][blk_k].qs;
+                            int sumy = 0, sumi = 0;
+                            for (int k = 0; k < 32; ++k) {
+                                int xv = (int)xq[k];
+                                sumy += xv;
+                                sumi += (int)w[k] * xv;
+                            }
+                            acc[t][r] += xd_ptrs[t][blk_k] * (((float)sumi + delta * (float)sumy) * sc);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2034,6 +2071,66 @@ struct HybridCpuMoEPool {
                             float sf0 = fmaf(d1, sumy_all[t][blk_k][1], d0 * sumy_all[t][blk_k][0]);
                             float sf1 = fmaf(d3, sumy_all[t][blk_k][3], d2 * sumy_all[t][blk_k][2]);
                             float inner = fmaf((float)sumi1 + sf1, sc1, ((float)sumi0 + sf0) * sc0);
+                            lv[t][lane] = (kbx < 4) ? (xd_ptrs[t][blk_k] * inner) : fmaf(xd_ptrs[t][blk_k], inner, lv[t][lane]);
+                        }
+                    }
+                }
+                for (int t = 0; t < m; ++t) {
+                    acc[t][r] = (n_kbx == 8) ? h_reduce32_butterfly(lv[t]) : h_reduce16_butterfly(lv[t]);
+                }
+            }
+        } else if (gtype == GGML_TYPE_IQ1_S) {
+            const __m256i ones8 = _mm256_set1_epi8(1);
+            float sumy_all[8][64];
+            for (int kbx = 0; kbx < n_kbx; ++kbx) {
+                for (int sub8 = 0; sub8 < 8; ++sub8) {
+                    const int blk_k = (kbx_beg + kbx) * 8 + sub8;
+                    for (int t = 0; t < m; ++t) {
+                        __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_ptrs[t][blk_k].qs));
+                        __m256i sy16 = _mm256_maddubs_epi16(ones8, xv);
+                        __m256i sy32 = _mm256_madd_epi16(sy16, ones16);
+                        int32_t tmp8[8];
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(tmp8), sy32);
+                        int total = 0;
+                        for (int q = 0; q < 8; ++q) total += tmp8[q];
+                        sumy_all[t][blk_k] = (float)total;
+                    }
+                }
+            }
+            for (int r = 0; r < 16; ++r) {
+                const uint8_t* rp = base + (size_t)(row0 + r) * row_bytes;
+                float lv[8][32];
+                for (int kbx = 0; kbx < n_kbx; ++kbx) {
+                    const uint8_t* bp = rp + (size_t)(kbx_beg + kbx) * sizeof(block_iq1_s);
+                    half dh; memcpy(&dh, bp, sizeof(half));
+                    const float db = h_fp16_to_f32(dh);
+                    const uint8_t* qs_all = bp + 2;
+                    const uint8_t* qh_all = bp + 34;
+                    const int sb0 = kbx & 3;
+                    for (int sub8 = 0; sub8 < 8; ++sub8) {
+                        const int blk_k = (kbx_beg + kbx) * 8 + sub8;
+                        const int lane  = sb0 * 8 + sub8;
+                        uint16_t qh16; memcpy(&qh16, qh_all + sub8 * 2, 2);
+                        const int qhl0 = (qh16 >> 0) & 7, qhl1 = (qh16 >> 3) & 7;
+                        const int qhl2 = (qh16 >> 6) & 7, qhl3 = (qh16 >> 9) & 7;
+                        uint32_t gr0 = h_iq1s_grid_gpu[qs_all[4 * sub8 + 0] | (qhl0 << 8)];
+                        uint32_t gr1 = h_iq1s_grid_gpu[qs_all[4 * sub8 + 1] | (qhl1 << 8)];
+                        uint32_t gr2 = h_iq1s_grid_gpu[qs_all[4 * sub8 + 2] | (qhl2 << 8)];
+                        uint32_t gr3 = h_iq1s_grid_gpu[qs_all[4 * sub8 + 3] | (qhl3 << 8)];
+                        const float sc = db * (float)(2 * ((qh16 >> 12) & 7) + 1);
+                        const float delta = (qh16 & 0x8000) ? -1.125f : -0.875f;
+                        const __m256i w_u8 = _mm256_setr_epi32(
+                            (int)( gr0       & 0x0F0F0F0Fu), (int)((gr0 >> 4) & 0x0F0F0F0Fu),
+                            (int)( gr1       & 0x0F0F0F0Fu), (int)((gr1 >> 4) & 0x0F0F0F0Fu),
+                            (int)( gr2       & 0x0F0F0F0Fu), (int)((gr2 >> 4) & 0x0F0F0F0Fu),
+                            (int)( gr3       & 0x0F0F0F0Fu), (int)((gr3 >> 4) & 0x0F0F0F0Fu));
+                        for (int t = 0; t < m; ++t) {
+                            __m256i xv  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_ptrs[t][blk_k].qs));
+                            __m256i p16 = _mm256_maddubs_epi16(w_u8, xv);
+                            __m256i p32 = _mm256_madd_epi16(p16, ones16);
+                            int sumi0 = hsum4_i32_avx2(_mm256_castsi256_si128(p32));
+                            int sumi1 = hsum4_i32_avx2(_mm256_extracti128_si256(p32, 1));
+                            float inner = ((float)(sumi0 + sumi1) + delta * sumy_all[t][blk_k]) * sc;
                             lv[t][lane] = (kbx < 4) ? (xd_ptrs[t][blk_k] * inner) : fmaf(xd_ptrs[t][blk_k], inner, lv[t][lane]);
                         }
                     }

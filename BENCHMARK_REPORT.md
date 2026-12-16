@@ -441,3 +441,26 @@ In Round 5 (`csrc/kernels_w22_qsa.cuh`, `csrc/engine.cu`), we activated Qwen4-35
   - `876d8zaltr1579`: **TERMINATED** (removed from active pod list).
   - Pre-existing stopped user pods `kn4ttjcxfpptl4` (`EXITED`, `runtime: null`) & `okxkq7ilc34l4x` (`EXITED`, `runtime: null`): **untouched**.
   - **Verified Active Spend**: **`$0.00/hr`**.
+
+---
+
+## 10. RTX 3070 8 GB Windows — Real OpenCode Long-Context Agentic Workload (Dec 16, 2026)
+
+> **Receipt**: [`benchmarks/rtx3070_opencode_longctx_20261216/SUMMARY.md`](benchmarks/rtx3070_opencode_longctx_20261216/SUMMARY.md) · raw `server.err.log`, parsed `requests.json` / `summary.json`, `telemetry.json`, plus same-build isolated reference logs.
+> **Workload**: real OpenCode desktop agent traffic through `tools/serve.py` (streaming, tools enabled, `--max-seq 262144 --kv int4 --mode hybrid --thinking-budget 2048`, auto prefix-cache 4 slots), not isolated synthetic 4K prompts.
+
+Across the 30 agent turns after the tiny 48-token startup turn, prompt context grew from `7,438` to `112,042` tokens (median `55,426`), with `28` `tool_calls` and `2` `stop` finishes:
+
+| Metric (`RTX 3070 8 GB`, `IQ3_XXS`, OpenCode workload) | Measured |
+|---|---:|
+| Prefix-cache reused tokens | `1,566,720` total (**91.90%** of prompt tokens) |
+| Fresh prefilled tokens | `138,089` total (`4,603.0` mean / turn) |
+| Fresh prefill throughput | median **`1,205.5 tok/s`** (`1,119–1,419` typical long-context turns); weighted **`1,364.0 tok/s`**; max `3,381` (first `7.4K` turn) |
+| Decode throughput | median **`125.1 tok/s`**; weighted **`126.6 tok/s`**; range `93.9–176.7` |
+| `avg_accept` | median `3.14x` (range `2.26–4.56x`) |
+| Completions | `10,639` tokens total; median `158.5` / turn |
+| Same-build isolated 4K prefill / short decode | `4,618.1 tok/s` (`ttft=0.880 s`) / `157.2 tok/s` (128 tok), `171.4 tok/s` (512 tok) |
+
+**Honest framing:** the isolated 4K prefill (`~4.6–5.9K tok/s`) and short-context decode (`~157–227 tok/s`) numbers are **not** what real long-context OpenCode turns sustain. At `18K–112K` agent context on 8 GB, fresh prefill is **~1.1–1.4K tok/s** and decode **~94–177 tok/s**, while prefix caching avoids recomputing ~92% of the prompt. Use the real-workload table above as the optimization baseline; repeatable synthetic harness: `tools/bench_opencode_workload.py`.
+
+**Post-optimization update (KV prefill staging, same day):** profiling the real 26K-prefix + 2K-suffix turn showed `qsa_attn = 1241.5/2082.2 ms` from host-spilled INT4 KV reads. Staging each layer's `[kv_vram_cap, chunk_end)` host KV slice into a reusable VRAM buffer (geometric 18/36/72 MiB) lifted the repeatable 2-turn suffix fresh prefill from `1600.4 -> 3475.7 tok/s` at 26K and `1350.1 -> 3393.7 tok/s` at 55K (identical output IDs; `qsa_attn` 1241→199 ms), and a 5-turn server harness (`6.8K->96.3K`) measured **`3427.4 tok/s` weighted fresh prefill** (`3267–3865 tok/s`, all >3K). Gate A parity (`std_short` 128 + edge lengths `65,67,100,156,333,16501`) is **0-diff PASS** across `nospec == dflash2 == hybrid`. Receipts: [`benchmarks/rtx3070_opencode_longctx_20261216/SUMMARY.md`](benchmarks/rtx3070_opencode_longctx_20261216/SUMMARY.md), `experiments.tsv`.

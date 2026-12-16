@@ -1,0 +1,17 @@
+[qwen4_fast_iq] INT4 KV host offload: 1.41 GiB pinned RAM, 1024-token INT8 VRAM prefix (10.6 MiB)
+[qwen4_fast_iq] PLE table preloaded into OS RAM cache: 10.73 GiB in 3.92s (wall 3.92s)
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.50 / 8.00 GiB
+GPU: NVIDIA GeForce RTX 3070 (sm_86, 46 SMs, 8.00 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.68 GiB s8tc_packed + compact DF2-Q4 LM) in 1.06s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+PLE IQ4_NL table (10.73 GiB on disk) via Windows unpinned mmap: staging 0.3 MiB/batch, 0.00 GiB pinned RAM (0.00s)
+Experts resident: 3193/10240 (31.2% VRAM = 3.51 GiB, Hybrid-CPU+DMA RAM = 11.28 GiB, profile=yes, AVX2+AdaptCache) loaded in 9.15s
+Wave 9 Hybrid Offload ON: 8 CPU threads (AVX2+FMA exact-INT8) + 3193-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+Ready! max_seq=262144 (INT4 KV, QSA-Top2048 INT8-TC) | VRAM used: 7.49 / 8.00 GiB (0.51 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=256, commit[1..8], DFlash2+Verify mega, df_vocab=160000, Lattice-DDTree ON)!
+=== PROMPT_IDX 0 (48 tokens) ===
+[PROF-DEC] steps=33 lookup=0 | per-step ms: total=24.38 draft_sync=2.34 ple_stage=1.31 verify_sync=21.12 adapt=0.86 other=-1.26 | ple_calls=66
+[PROF-ADAPT] steps=32 total=24.20 draft=2.34 verify=20.96 | nonadapt total=30.03
+[HYBRID] 128 tokens | 157.2 tok/s | avg_accept=3.848 | prefill=246.3 tok/s (ttft=0.195s) | first 16 ids: 2 2500 264 6328 6424 48927 264 4997 271 550 561 9237 49283 271 32 5010
+ALL_DFLASH2_IDS:2,2500,264,6328,6424,48927,264,4997,271,550,561,9237,49283,271,32,5010,1898,13640,2972,10250,332,310,2972,1595,15250,332,1608,264,2972,8038,709,159034,41382,264,869,369,264,2250,28253,1817,25,271,16,13,2972,6169,279,1328,332,11069,18082,449,1857,198,17,13,2972,10533,310,421,1857,332,303,279,16045,1287,198,18,13,2972,54909,866,18188,332,413,279,9167,369,23598,539,264,2086,1328,271,4277,271,550,14392,13909,12,8046,48622,271,13962,14392,220,16,1892,6328,279,1328,271,760,5010,709,31637,264,1328,1083,449,7308,11,1179,4829,424,57844,279,1898,1331,310,615,264,9167,1857,13,271,71093,198

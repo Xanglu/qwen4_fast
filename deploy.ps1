@@ -433,7 +433,7 @@ if ($NeedDownload) {
                 Assert-Ok "Compiling qwen4_fast.exe"
                 Backup-AndSwapFile -SrcFile (Join-Path $InstallDir "qwen4_fast.exe.new") -DestFile $BinPath
             } else {
-                & nvcc -O3 -std=c++17 -Icsrc --use_fast_math "-gencode=arch=compute_$SmNum,code=sm_$SmNum" csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe.new
+                & nvcc -O3 -std=c++17 -Icsrc --use_fast_math "-gencode=arch=compute_$SmNum,code=sm_$SmNum" csrc\engine_iq.cu -lcublas -lcublasLt -o qwen4_fast_iq.exe.new
                 Assert-Ok "Compiling qwen4_fast_iq.exe"
                 Backup-AndSwapFile -SrcFile (Join-Path $InstallDir "qwen4_fast_iq.exe.new") -DestFile $BinPath
             }

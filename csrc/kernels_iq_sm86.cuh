@@ -1940,7 +1940,7 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
 // One block per token processes all 4 HC streams, so block_out is loaded once
 // and reused in registers (saves 3/4 of its global reads). Bit-identical to
 // k_hc_combine_cvec_norm_q8 with block_out / block_out_sk2 inputs.
-template<bool BLK_HALF = false>
+template<bool BLK_HALF = false, bool FUSED_MOE = false, bool FUSED_MOE_F32 = false>
 __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8_b4(
     __nv_bfloat16* __restrict__ hyper_io,         // [B, 8192]
     const __nv_bfloat16* __restrict__ block_out,  // [B, 2048] (BF16 or FP16 when BLK_HALF)
@@ -1952,14 +1952,73 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8_b4(
     block_q8_1* __restrict__ next_q8,             // [B, 256]
     const float* __restrict__ block_out_sk2,      // [2, B, 2048] (nullable)
     int sk2_B,
-    half* __restrict__ next_normed_f16            // optional FP16 normed output
+    half* __restrict__ next_normed_f16,           // optional FP16 normed output
+    const half* __restrict__ moe_part8_half = nullptr,
+    const half* __restrict__ sh_out_half = nullptr,
+    const float* __restrict__ sh_gate_raw = nullptr,
+    const float* __restrict__ moe_part8_f32 = nullptr,
+    const __nv_bfloat16* __restrict__ sh_out_bf = nullptr
 ) {
     int b = blockIdx.x;
     int tid = threadIdx.x; // 0..255 -> 8 dims each
     __shared__ float smem[8];
 
     float bf[8];
-    if (block_out_sk2 != nullptr) {
+    if constexpr (FUSED_MOE) {
+        float sg = sigmoid_f32(sh_gate_raw[b]);
+        uint4 sv = reinterpret_cast<const uint4*>(sh_out_half + (size_t)b * HIDDEN_SIZE)[tid];
+        const half2* h2s = reinterpret_cast<const half2*>(&sv);
+        float mf[8] = {0,0,0,0,0,0,0,0};
+        #pragma unroll
+        for (int k = 0; k < TOP_K; ++k) {
+            const uint4* mp = reinterpret_cast<const uint4*>(
+                moe_part8_half + ((size_t)b * TOP_K + k) * HIDDEN_SIZE);
+            uint4 hv = mp[tid];
+            const half2* h2 = reinterpret_cast<const half2*>(&hv);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __half22float2(h2[j]);
+                mf[2*j+0] += f.x; mf[2*j+1] += f.y;
+            }
+        }
+        __nv_bfloat162 o2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 hf = __half22float2(h2s[j]);
+            __nv_bfloat162 sb = __floats2bfloat162_rn(hf.x, hf.y);
+            float2 fs = __bfloat1622float2(sb);
+            o2[j] = __floats2bfloat162_rn(mf[2*j+0] + fs.x * sg, mf[2*j+1] + fs.y * sg);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fb = __bfloat1622float2(o2[j]);
+            bf[2*j+0] = fb.x; bf[2*j+1] = fb.y;
+        }
+    } else if constexpr (FUSED_MOE_F32) {
+        float sg = sigmoid_f32(sh_gate_raw[b]);
+        uint4 sv = reinterpret_cast<const uint4*>(sh_out_bf + (size_t)b * HIDDEN_SIZE)[tid];
+        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
+        float mf[8] = {0,0,0,0,0,0,0,0};
+        #pragma unroll
+        for (int k = 0; k < TOP_K; ++k) {
+            const float4* mp = reinterpret_cast<const float4*>(
+                moe_part8_f32 + ((size_t)b * TOP_K + k) * HIDDEN_SIZE);
+            float4 m0 = mp[tid * 2 + 0], m1 = mp[tid * 2 + 1];
+            mf[0] += m0.x; mf[1] += m0.y; mf[2] += m0.z; mf[3] += m0.w;
+            mf[4] += m1.x; mf[5] += m1.y; mf[6] += m1.z; mf[7] += m1.w;
+        }
+        __nv_bfloat162 o2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fs = __bfloat1622float2(s2[j]);
+            o2[j] = __floats2bfloat162_rn(mf[2*j+0] + fs.x * sg, mf[2*j+1] + fs.y * sg);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fb = __bfloat1622float2(o2[j]);
+            bf[2*j+0] = fb.x; bf[2*j+1] = fb.y;
+        }
+    } else if (block_out_sk2 != nullptr) {
         const float4* p0 = reinterpret_cast<const float4*>(block_out_sk2 + (size_t)b * HIDDEN_SIZE);
         const float4* p1 = reinterpret_cast<const float4*>(block_out_sk2 + (size_t)(sk2_B + b) * HIDDEN_SIZE);
         float4 a0 = p0[tid * 2 + 0], a1 = p0[tid * 2 + 1];
@@ -5079,6 +5138,7 @@ __global__ void __launch_bounds__(256) k_df_embed_block_iq(
         case GGML_TYPE_IQ2_XS:  MACRO_CALL(GGML_TYPE_IQ2_XS);  break; \
         case GGML_TYPE_IQ2_XXS: MACRO_CALL(GGML_TYPE_IQ2_XXS); break; \
         case GGML_TYPE_IQ1_M:   MACRO_CALL(GGML_TYPE_IQ1_M);   break; \
+        case GGML_TYPE_IQ1_S:   MACRO_CALL(GGML_TYPE_IQ1_S);   break; \
         default: break; \
     }
 

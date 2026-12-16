@@ -1,0 +1,156 @@
+{
+  "workload": "synthetic long-context multi-turn tool-enabled agent",
+  "base_url": "http://127.0.0.1:8080/v1",
+  "model": "qwen4-35b-a3b",
+  "targets": [
+    7500,
+    16000,
+    32000,
+    64000,
+    96000
+  ],
+  "max_tokens": 256,
+  "reasoning_effort": "high",
+  "turns": 5,
+  "prompt_tokens": {
+    "n": 5,
+    "min": 6836,
+    "median": 32282,
+    "mean": 43188.8,
+    "max": 96275
+  },
+  "prefix_reused_total": 114688,
+  "fresh_prefilled_total": 101256,
+  "prefill_tps": {
+    "n": 5,
+    "min": 3267.1,
+    "median": 3471.0,
+    "mean": 3538.06,
+    "max": 3865.2
+  },
+  "fresh_prefill_tps_weighted": 3427.3708340638423,
+  "decode_tps": {
+    "n": 5,
+    "min": 103.1,
+    "median": 110.49,
+    "mean": 110.454,
+    "max": 118.64
+  },
+  "decode_tps_weighted": 110.76009208444523,
+  "avg_accept": {
+    "n": 5,
+    "min": 2.25,
+    "median": 2.56,
+    "mean": 2.506,
+    "max": 2.69
+  },
+  "finish_reasons": {
+    "length": 2,
+    "tool_calls": 3
+  },
+  "results": [
+    {
+      "turn": 0,
+      "target_prompt_tokens": 7500,
+      "prompt_tokens": 6836,
+      "completion_tokens": 134,
+      "prefix_reused": 0,
+      "fresh_prefilled": 6836,
+      "prefill_tps": 3683.8,
+      "decode_tps": 110.49,
+      "avg_accept": 2.69,
+      "finish_reason": "tool_calls",
+      "tool_calls": 1,
+      "tool_names": [
+        "get_weather"
+      ],
+      "wall_sec": 3.4876,
+      "ttft_sec": 1.9167,
+      "content_chars": 166,
+      "reasoning_chars": 253,
+      "gen_line": "[gen] stream prompt=6836 comp=134 prefill=3684 tok/s decode=110.5 tok/s accept=2.69x finish=tool_calls"
+    },
+    {
+      "turn": 1,
+      "target_prompt_tokens": 16000,
+      "prompt_tokens": 16256,
+      "completion_tokens": 166,
+      "prefix_reused": 6144,
+      "fresh_prefilled": 10112,
+      "prefill_tps": 3865.2,
+      "decode_tps": 118.64,
+      "avg_accept": 2.59,
+      "finish_reason": "tool_calls",
+      "tool_calls": 2,
+      "tool_names": [
+        "get_weather",
+        "bash"
+      ],
+      "wall_sec": 4.61,
+      "ttft_sec": 2.6437,
+      "content_chars": 0,
+      "reasoning_chars": 517,
+      "gen_line": "[gen] stream prompt=16256 comp=166 prefill=3865 tok/s decode=118.6 tok/s accept=2.59x finish=tool_calls"
+    },
+    {
+      "turn": 2,
+      "target_prompt_tokens": 32000,
+      "prompt_tokens": 32282,
+      "completion_tokens": 94,
+      "prefix_reused": 14336,
+      "fresh_prefilled": 17946,
+      "prefill_tps": 3471.0,
+      "decode_tps": 103.1,
+      "avg_accept": 2.44,
+      "finish_reason": "tool_calls",
+      "tool_calls": 1,
+      "tool_names": [
+        "bash"
+      ],
+      "wall_sec": 6.1138,
+      "ttft_sec": 5.2105,
+      "content_chars": 53,
+      "reasoning_chars": 195,
+      "gen_line": "[gen] stream prompt=32282 comp=94 prefill=3471 tok/s decode=103.1 tok/s accept=2.44x finish=tool_calls"
+    },
+    {
+      "turn": 3,
+      "target_prompt_tokens": 64000,
+      "prompt_tokens": 64295,
+      "completion_tokens": 256,
+      "prefix_reused": 30720,
+      "fresh_prefilled": 33575,
+      "prefill_tps": 3403.2,
+      "decode_tps": 112.65,
+      "avg_accept": 2.56,
+      "finish_reason": "length",
+      "tool_calls": 0,
+      "tool_names": [],
+      "wall_sec": 12.6297,
+      "ttft_sec": 9.9359,
+      "content_chars": 868,
+      "reasoning_chars": 196,
+      "gen_line": "[gen] stream prompt=64295 comp=256 prefill=3403 tok/s decode=112.7 tok/s accept=2.56x finish=length"
+    },
+    {
+      "turn": 4,
+      "target_prompt_tokens": 96000,
+      "prompt_tokens": 96275,
+      "completion_tokens": 256,
+      "prefix_reused": 63488,
+      "fresh_prefilled": 32787,
+      "prefill_tps": 3267.1,
+      "decode_tps": 107.39,
+      "avg_accept": 2.25,
+      "finish_reason": "length",
+      "tool_calls": 0,
+      "tool_names": [],
+      "wall_sec": 12.7375,
+      "ttft_sec": 10.0917,
+      "content_chars": 881,
+      "reasoning_chars": 249,
+      "gen_line": "[gen] stream prompt=96275 comp=256 prefill=3267 tok/s decode=107.4 tok/s accept=2.25x finish=length"
+    }
+  ],
+  "prefix_reuse_fraction": 0.5311006557255584
+}

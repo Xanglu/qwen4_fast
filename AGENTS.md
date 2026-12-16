@@ -37,7 +37,7 @@ nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
   -gencode arch=compute_89,code=sm_89 \
   -gencode arch=compute_90,code=sm_90 \
   -gencode arch=compute_120,code=sm_120 \
-  csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+  csrc/engine_iq.cu -lcublas -lcublasLt -o qwen4_fast_iq
 
 # 3. Apple Silicon Metal 3.1 engine (macOS arm64):
 make -f Makefile.metal

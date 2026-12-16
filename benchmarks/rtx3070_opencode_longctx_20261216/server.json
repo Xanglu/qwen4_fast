@@ -1,0 +1,9 @@
+{
+  "host": "127.0.0.1",
+  "models_dir": "C:\\Users\\Jacob\\.qwen4_fast\\models",
+  "api_key": "",
+  "port": 8080,
+  "max_seq": 262144,
+  "track": "iq3_xxs",
+  "pid": 25576
+}

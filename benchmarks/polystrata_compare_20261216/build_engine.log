@@ -1,0 +1,164 @@
+[build] nvcc engine_iq.cu ...
+C:\Users\Jacob\Projects\qwen4-3070\csrc\ple_table_iq.hpp(1014): warning #186-D: pointless comparison of unsigned integer with zero
+              if (w < ((((DWORD )0x00000000L) ) + 0 ) || w >= ((((DWORD )0x00000000L) ) + 0 ) + (DWORD)K) {
+                    ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\ple_table_iq.hpp(1014): warning #186-D: pointless comparison of unsigned integer with zero
+              if (w < ((((DWORD )0x00000000L) ) + 0 ) || w >= ((((DWORD )0x00000000L) ) + 0 ) + (DWORD)K) {
+                    ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(2693): warning #177-D: variable "k1" was declared but never referenced
+              int k0 = gth * 2, k1 = k0 + 8;
+                                ^
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4709): warning #177-D: variable "b_raw" was declared but never referenced
+                  float b_raw = ba[(size_t)(b0 + t) * 64 + vh];
+                        ^
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu(3268): warning #550-D: variable "layer_dirty" was set but never used
+          bool layer_dirty[NUM_LAYERS]{};
+               ^
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu(5677): warning #177-D: variable "prof_ple_calls" was declared but never referenced
+          uint64_t prof_ple_calls = 0;
+                   ^
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu(5678): warning #177-D: variable "prof_h_gb" was declared but never referenced
+          double prof_h_ga = 0, prof_h_gb = 0, prof_h_memcpy = 0, prof_h_sync = 0, prof_h_poll = 0, prof_h_glaunch_ga = 0, prof_h_glaunch_gb = 0;
+                                ^
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(162): warning #177-D: variable "kbx" was declared but never referenced
+      int kbx = blk >> 3;
+          ^
+          detected during:
+            instantiation of "void q4iq::load_row_s8tc_32<GTYPE>(const uint8_t *, int, int, uint32_t &, uint32_t &, float &, float &) [with GTYPE=2]" at line 227
+            instantiation of "void q4iq::mma_step_s8tc_32<GTYPE>(const uint8_t *, __nv_bool, const uint8_t *, __nv_bool, const q4iq::block_q8_1 *, int, int, int, int, int, float &, float &, float &, float &) [with GTYPE=2]" at line 329
+            instantiation of "void q4iq::k_ggml_mmq_s8tc_b8_16r_sk4<GTYPE,OUT_F32>(const uint8_t *, const q4iq::block_q8_1 *, void *, int, int, size_t, int) [with GTYPE=2, OUT_F32=true]" at line 1698 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(163): warning #177-D: variable "sub8" was declared but never referenced
+      int sub8 = blk & 7;
+          ^
+          detected during:
+            instantiation of "void q4iq::load_row_s8tc_32<GTYPE>(const uint8_t *, int, int, uint32_t &, uint32_t &, float &, float &) [with GTYPE=2]" at line 227
+            instantiation of "void q4iq::mma_step_s8tc_32<GTYPE>(const uint8_t *, __nv_bool, const uint8_t *, __nv_bool, const q4iq::block_q8_1 *, int, int, int, int, int, float &, float &, float &, float &) [with GTYPE=2]" at line 329
+            instantiation of "void q4iq::k_ggml_mmq_s8tc_b8_16r_sk4<GTYPE,OUT_F32>(const uint8_t *, const q4iq::block_q8_1 *, void *, int, int, size_t, int) [with GTYPE=2, OUT_F32=true]" at line 1698 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(162): warning #177-D: variable "kbx" was declared but never referenced
+      int kbx = blk >> 3;
+          ^
+          detected during:
+            instantiation of "void q4iq::load_row_s8tc_32<GTYPE>(const uint8_t *, int, int, uint32_t &, uint32_t &, float &, float &) [with GTYPE=8]" at line 437 of C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh
+            instantiation of "void q4iq::k_repack_to_s8tc<GTYPE>(const uint8_t *, void *, int, int, size_t) [with GTYPE=8]" at line 2002 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(163): warning #177-D: variable "sub8" was declared but never referenced
+      int sub8 = blk & 7;
+          ^
+          detected during:
+            instantiation of "void q4iq::load_row_s8tc_32<GTYPE>(const uint8_t *, int, int, uint32_t &, uint32_t &, float &, float &) [with GTYPE=8]" at line 437 of C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh
+            instantiation of "void q4iq::k_repack_to_s8tc<GTYPE>(const uint8_t *, void *, int, int, size_t) [with GTYPE=8]" at line 2002 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4132): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_gu_silu_s8tc_pf_wl<GU_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const q4iq::block_q8_1 *, q4iq::block_q8_1 *, size_t, size_t) [with GU_TYPE=23]" at line 2877 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4132): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_gu_silu_s8tc_pf_wl<GU_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const q4iq::block_q8_1 *, q4iq::block_q8_1 *, size_t, size_t) [with GU_TYPE=21]" at line 2877 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4132): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_gu_silu_s8tc_pf_wl<GU_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const q4iq::block_q8_1 *, q4iq::block_q8_1 *, size_t, size_t) [with GU_TYPE=18]" at line 2877 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4132): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_gu_silu_s8tc_pf_wl<GU_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const q4iq::block_q8_1 *, q4iq::block_q8_1 *, size_t, size_t) [with GU_TYPE=16]" at line 2877 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4132): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_gu_silu_s8tc_pf_wl<GU_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const q4iq::block_q8_1 *, q4iq::block_q8_1 *, size_t, size_t) [with GU_TYPE=19]" at line 2877 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4322): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_down_s8tc_pf_wl<DN_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const int *, const float *, const q4iq::block_q8_1 *, float *, size_t, size_t) [with DN_TYPE=23]" at line 2891 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4322): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_down_s8tc_pf_wl<DN_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const int *, const float *, const q4iq::block_q8_1 *, float *, size_t, size_t) [with DN_TYPE=21]" at line 2891 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4322): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_down_s8tc_pf_wl<DN_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const int *, const float *, const q4iq::block_q8_1 *, float *, size_t, size_t) [with DN_TYPE=18]" at line 2891 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4322): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_down_s8tc_pf_wl<DN_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const int *, const float *, const q4iq::block_q8_1 *, float *, size_t, size_t) [with DN_TYPE=16]" at line 2891 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(4322): warning #177-D: variable "sSc1" was declared but never referenced
+      __declspec(__shared__) float sSc1[32][9];
+                                   ^
+          detected during instantiation of "void q4iq::k_moe_down_s8tc_pf_wl<DN_TYPE>(const uint8_t *const *, const int *, const int *, const int *, const int *, const int *, const int *, const float *, const q4iq::block_q8_1 *, float *, size_t, size_t) [with DN_TYPE=19]" at line 2891 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(3582): warning #177-D: variable "do_tree" was declared but never referenced
+          const bool do_tree = (TREE_MODE && b0 == 0 && tree_spec != nullptr && !tree_spec->is_linear);
+                     ^
+          detected during instantiation of "void q4iq::k_gdn_recurrence_iq(const __nv_bfloat16 *, const float *, const float *, const float *, const float *, float *, float *, __nv_bfloat16 *, int, const q4iq::TreeSpecIQ *) [with TREE_MODE=false]" at line 3863 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(3546): warning #177-D: variable "s_branch_S" was declared but never referenced
+      alignas(16) __declspec(__shared__) float s_branch_S[TREE_MODE ? 3 : 1][TREE_MODE ? 16 : 1][TREE_MODE ? 128 : 1];
+                                               ^
+          detected during instantiation of "void q4iq::k_gdn_recurrence_iq(const __nv_bfloat16 *, const float *, const float *, const float *, const float *, float *, float *, __nv_bfloat16 *, int, const q4iq::TreeSpecIQ *) [with TREE_MODE=false]" at line 3863 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(2307): warning #177-D: variable "Ks" was declared but never referenced
+                  const half* Ks = (KV_MODE != 0) ? (kv_hi ? K_scales_hi : K_scales) : nullptr;
+                              ^
+          detected during instantiation of "void q4iq::k_qsa_gqa8_f16tc_iq<KV_MODE,PACKED_I8>(const __nv_bfloat16 *, const void *, const void *, const half *, const half *, const int *, float *, float *, float *, const int *, int, int, const q4iq::TreeSpecIQ *, const void *, const void *, const half *, const half *, int, const uint8_t *const *, const int32_t *const *, int) [with KV_MODE=0, PACKED_I8=false]" at line 3998 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_w4.cuh(2308): warning #177-D: variable "Vs" was declared but never referenced
+                  const half* Vs = (KV_MODE != 0) ? (kv_hi ? V_scales_hi : V_scales) : nullptr;
+                              ^
+          detected during instantiation of "void q4iq::k_qsa_gqa8_f16tc_iq<KV_MODE,PACKED_I8>(const __nv_bfloat16 *, const void *, const void *, const half *, const half *, const int *, float *, float *, float *, const int *, int, int, const q4iq::TreeSpecIQ *, const void *, const void *, const half *, const half *, int, const uint8_t *const *, const int32_t *const *, int) [with KV_MODE=0, PACKED_I8=false]" at line 3998 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(2938): warning #177-D: variable "ks_s" was declared but never referenced
+          const half* ks_s = (KV_MODE != 0) ? (s_hi ? k_scales_hi[qi] : k_scales[qi]) : nullptr;
+                      ^
+          detected during instantiation of "void q4iq::k_qsa_kv_compact_commit_iq<KV_MODE>(void *const *, void *const *, half *const *, half *const *, void *const *, void *const *, half *const *, half *const *, const int *, int, const int8_t *, int, int, int) [with KV_MODE=0]" at line 5585 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(2939): warning #177-D: variable "ks_d" was declared but never referenced
+          half*       ks_d = (KV_MODE != 0) ? (d_hi ? k_scales_hi[qi] : k_scales[qi]) : nullptr;
+                      ^
+          detected during instantiation of "void q4iq::k_qsa_kv_compact_commit_iq<KV_MODE>(void *const *, void *const *, half *const *, half *const *, void *const *, void *const *, half *const *, half *const *, const int *, int, const int8_t *, int, int, int) [with KV_MODE=0]" at line 5585 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(2940): warning #177-D: variable "vs_s" was declared but never referenced
+          const half* vs_s = (KV_MODE != 0) ? (s_hi ? v_scales_hi[qi] : v_scales[qi]) : nullptr;
+                      ^
+          detected during instantiation of "void q4iq::k_qsa_kv_compact_commit_iq<KV_MODE>(void *const *, void *const *, half *const *, half *const *, void *const *, void *const *, half *const *, half *const *, const int *, int, const int8_t *, int, int, int) [with KV_MODE=0]" at line 5585 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+C:\Users\Jacob\Projects\qwen4-3070\csrc\kernels_iq_sm86.cuh(2941): warning #177-D: variable "vs_d" was declared but never referenced
+          half*       vs_d = (KV_MODE != 0) ? (d_hi ? v_scales_hi[qi] : v_scales[qi]) : nullptr;
+                      ^
+          detected during instantiation of "void q4iq::k_qsa_kv_compact_commit_iq<KV_MODE>(void *const *, void *const *, half *const *, half *const *, void *const *, void *const *, half *const *, half *const *, const int *, int, const int8_t *, int, int, int) [with KV_MODE=0]" at line 5585 of C:\Users\Jacob\Projects\qwen4-3070\csrc\engine_iq.cu
+
+engine_iq.cu
+tmpxft_00004a1c_00000000-10_engine_iq.cudafe1.cpp
+[build] nvcc kernels_moe.cu ...
+kernels_moe.cu
+tmpxft_00005f18_00000000-10_kernels_moe.cudafe1.cpp
+[build] link ...
+engine_iq.obj
+kernels_moe.obj
+host_wait.obj
+LINK : warning LNK4098: defaultlib 'MSVCRT' conflicts with use of other libs; use /NODEFAULTLIB:library
+[build] ok: C:\Users\Jacob\Projects\qwen4-3070\build-win\qwen4_fast_iq.exe 12/16/2026 14:50:36

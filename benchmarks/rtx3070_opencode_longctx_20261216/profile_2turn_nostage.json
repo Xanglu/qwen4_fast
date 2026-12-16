@@ -1,0 +1,95 @@
+{
+  "prefixes": [
+    26000,
+    55000
+  ],
+  "suffix": 2048,
+  "wall_s": 53.97371768951416,
+  "rc": 0,
+  "pairs": [
+    {
+      "prefix_tokens": 26000,
+      "suffix_tokens": 2048,
+      "fill_prompt": {
+        "prompt": 0,
+        "tokens": 26000,
+        "gen_tokens": 8,
+        "decode_tps": 152.2,
+        "prefill_tps": 2876.7,
+        "ttft_s": 9.038,
+        "first_ids": [
+          "271",
+          "727",
+          "1817",
+          "36040",
+          "74830",
+          "11",
+          "3136",
+          "20759"
+        ],
+        "line": "[HYBRID] 8 tokens | 152.2 tok/s | avg_accept=8.000 | prefill=2876.7 tok/s (ttft=9.038s) | first 16 ids: 271 727 1817 36040 74830 11 3136 20759"
+      },
+      "suffix_prompt": {
+        "prompt": 1,
+        "tokens": 28048,
+        "gen_tokens": 8,
+        "decode_tps": 185.8,
+        "prefill_tps": 1600.4,
+        "ttft_s": 2.17,
+        "first_ids": [
+          "427",
+          "303",
+          "7189",
+          "25",
+          "198",
+          "285",
+          "2702",
+          "1373"
+        ],
+        "line": "[HYBRID] 8 tokens | 185.8 tok/s | avg_accept=8.000 | prefill=1600.4 tok/s (ttft=2.170s) | first 16 ids: 427 303 7189 25 198 285 2702 1373"
+      }
+    },
+    {
+      "prefix_tokens": 55000,
+      "suffix_tokens": 2048,
+      "fill_prompt": {
+        "prompt": 2,
+        "tokens": 55000,
+        "gen_tokens": 8,
+        "decode_tps": 197.2,
+        "prefill_tps": 1328.4,
+        "ttft_s": 22.904,
+        "first_ids": [
+          "1817",
+          "36040",
+          "74830",
+          "11",
+          "3136",
+          "20759",
+          "28",
+          "17"
+        ],
+        "line": "[HYBRID] 8 tokens | 197.2 tok/s | avg_accept=8.000 | prefill=1328.4 tok/s (ttft=22.904s) | first 16 ids: 1817 36040 74830 11 3136 20759 28 17"
+      },
+      "suffix_prompt": {
+        "prompt": 3,
+        "tokens": 57048,
+        "gen_tokens": 8,
+        "decode_tps": 235.9,
+        "prefill_tps": 1350.1,
+        "ttft_s": 2.815,
+        "first_ids": [
+          "427",
+          "303",
+          "7189",
+          "25",
+          "198",
+          "285",
+          "2702",
+          "1373"
+        ],
+        "line": "[HYBRID] 8 tokens | 235.9 tok/s | avg_accept=8.000 | prefill=1350.1 tok/s (ttft=2.815s) | first 16 ids: 427 303 7189 25 198 285 2702 1373"
+      }
+    }
+  ]
+}

@@ -614,10 +614,13 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
 }
 
 
-template<int GTYPE, int NG = 4>
+template<int GTYPE> struct stile_xds_t { using type = float; };
+template<> struct stile_xds_t<GGML_TYPE_Q4_K> { using type = half2; };
+
+template<int GTYPE, int NG = 4, bool FULL = false>
 __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
     const uint8_t* __restrict__ base, int st_idx, int lane, int gid, int gth, int tb0, int m,
-    const int sXq[64][68], const half2 sXds[8][64],
+    const int sXq[64][68], const typename stile_xds_t<GTYPE>::type sXds[8][64],
     float c[NG][4]
 ) {
     if constexpr (GTYPE == GGML_TYPE_IQ4_XS) {
@@ -641,7 +644,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
-                float dx0 = __low2float(sXds[sub8][t0]), dx1 = __low2float(sXds[sub8][t1]);
+                float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, (uint32_t)v0.x,(uint32_t)v1.x,(uint32_t)v0.y,(uint32_t)v1.y, b0,b1);
                 c[g][0] = fmaf((float)id0, dw0 * dx0, c[g][0]); c[g][1] = fmaf((float)id1, dw0 * dx1, c[g][1]);
@@ -714,7 +717,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
-                float dx0 = __low2float(sXds[sub8][t0]), dx1 = __low2float(sXds[sub8][t1]);
+                float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
                 c[g][0] = fmaf((float)id0, dw0 * dx0, c[g][0]); c[g][1] = fmaf((float)id1, dw0 * dx1, c[g][1]);
@@ -727,7 +730,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         float d0 = __half2float(st->d[gid]), d1 = __half2float(st->d[gid + 8]);
         uint32_t sc0 = st->sc[gid], sc1 = st->sc[gid + 8];
         int sh_lo = gth * 4, sh_hi = 16 + gth * 4;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int sub8 = 0; sub8 < 8; ++sub8) {
             float dw0 = d0 * (float)(1 + 2 * (int)((sc0 >> (sub8 * 4)) & 0x0Fu));
             float dw1 = d1 * (float)(1 + 2 * (int)((sc1 >> (sub8 * 4)) & 0x0Fu));
@@ -747,11 +750,11 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
             #pragma unroll
             for (int g = 0; g < NG; ++g) {
                 const int tbase = tb0 + 8 * g;
-                if (tbase >= m) break;
+                if constexpr (!FULL) { if (tbase >= m) break; }
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
-                float dx0 = __low2float(sXds[sub8][t0]), dx1 = __low2float(sXds[sub8][t1]);
+                float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
                 c[g][0] = fmaf((float)id0, dw0 * dx0, c[g][0]); c[g][1] = fmaf((float)id1, dw0 * dx1, c[g][1]);
@@ -768,7 +771,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         int sg_lo = gth * 4, sg_hi = 16 + gth * 4;
         const uint32_t sel_lo = 0x4440u | (uint32_t)l_lo;
         const uint32_t sel_hi = 0x4440u | (uint32_t)(l_lo + 2);
-        #pragma unroll 4
+        #pragma unroll 8
         for (int sub8 = 0; sub8 < 8; ++sub8) {
             uint32_t scb0 = (uint32_t)st->sc[sub8][gid], scb1 = (uint32_t)st->sc[sub8][gid + 8];
             float ls0_0 = fmaf(__int2float_rn((int)(scb0 & 0x0Fu)), 0.25f, 0.125f);
@@ -795,7 +798,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
-                float dx0 = __low2float(sXds[sub8][t0]), dx1 = __low2float(sXds[sub8][t1]);
+                float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
                 mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
                 mma_m16n8k16_s8(ih0,ih1,ih2,ih3, a2,a3, b1);
@@ -813,7 +816,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         int l_lo = gth >> 1, wh = gth & 1;
         int q_sh = l_lo * 16;
         uint32_t smask = wh ? 0x80402010u : 0x08040201u;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int sub8 = 0; sub8 < 8; ++sub8) {
             uint8_t scb0 = st->sc[sub8][gid], scb1 = st->sc[sub8][gid + 8];
             float ls0_0 = (0.5f + (float)(scb0 & 0x0Fu)) * 0.25f;
@@ -841,7 +844,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
-                float dx0 = __low2float(sXds[sub8][t0]), dx1 = __low2float(sXds[sub8][t1]);
+                float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
                 mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
                 mma_m16n8k16_s8(ih0,ih1,ih2,ih3, a2,a3, b1);
@@ -860,7 +863,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         int q_sh = l_lo * 8;
         int sh_lo = l_lo * 7, sh_hi = sh_lo + 14;
         uint32_t smask = wh ? 0x80402010u : 0x08040201u;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int sub8 = 0; sub8 < 8; ++sub8) {
             uint32_t aux0 = st->aux[sub8][gid], aux1 = st->aux[sub8][gid + 8];
             float dw0 = d0 * (0.5f + (float)(aux0 >> 28)) * 0.25f;
@@ -882,7 +885,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
                 uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
-                float dx0 = __low2float(sXds[sub8][t0]), dx1 = __low2float(sXds[sub8][t1]);
+                float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
                 c[g][0] = fmaf((float)id0, dw0 * dx0, c[g][0]); c[g][1] = fmaf((float)id1, dw0 * dx1, c[g][1]);
@@ -1284,7 +1287,7 @@ __global__ void __launch_bounds__(256, 2) k_moe_down_s8tc_pf_stile(
 
 
 template<int GTYPE>
-__global__ void __launch_bounds__(128, 5) k_moe_gu_silu_s8tc_pf_stile4(
+__global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ tile_exp,
     const int* __restrict__ tile_start,
@@ -1296,28 +1299,24 @@ __global__ void __launch_bounds__(128, 5) k_moe_gu_silu_s8tc_pf_stile4(
     size_t up_off
 ) {
     int n_tiles = n_tiles_ptr[0];
-    int blk     = blockIdx.x;
-    int tid     = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    int gid     = lane >> 2, gth = lane & 3;
-    int rt      = wid & 1;   // 16-row half of the 32-row block
-    int mat     = wid >> 1;  // 0=gate, 1=up: one warp keeps weights for all 64 tokens
-    int tb0     = 0;
+    int blk_pair = blockIdx.x;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int sub  = wid >> 2;     // 0/1: two 32-column blocks share the staged X tile
+    int lwid = wid & 3;
+    int rt   = lwid & 1;     // 16-row half of the 32-row block
+    int mat  = lwid >> 1;    // 0=gate, 1=up
+    int blk  = blk_pair * 2 + sub;
 
-    __shared__ __align__(16) int   sXq[64][68];
-    __shared__ __align__(16) half2 sXds[8][64];
+    __shared__ __align__(16) int sXq[64][68];
+    using XdsT = typename stile_xds_t<GTYPE>::type;
+    __shared__ __align__(16) XdsT sXds[8][64];
 
     for (int tidx = blockIdx.y; tidx < n_tiles; tidx += gridDim.y) {
         int exp_id = tile_exp[tidx];
         int start  = tile_start[tidx];
         int m      = tile_cnt[tidx];
         if (m <= 0) continue;
-
-        int tok_r[4];
-        #pragma unroll
-        for (int rep = 0; rep < 4; ++rep) {
-            int tt = (tid + rep * 128) >> 3;
-            tok_r[rep] = (tt < m) ? sorted_tok[start + tt] : 0;
-        }
 
         const uint8_t* base_g = exp_ptrs[exp_id];
         const uint8_t* base_u = base_g + up_off;
@@ -1328,65 +1327,80 @@ __global__ void __launch_bounds__(128, 5) k_moe_gu_silu_s8tc_pf_stile4(
 
         for (int kbx = 0; kbx < 8; ++kbx) {
             #pragma unroll
-            for (int rep = 0; rep < 4; ++rep) {
-                int idx = tid + rep * 128;
+            for (int rep = 0; rep < 2; ++rep) {
+                int idx = tid + rep * 256;
                 int t   = idx >> 3;
                 int s8  = idx & 7;
                 int off = s8 * 8;
                 if (t < m) {
-                    const block_q8_1* bx = x_q8 + (size_t)tok_r[rep] * 64 + kbx * 8 + s8;
+                    int tok = sorted_tok[start + t];
+                    const block_q8_1* bx = x_q8 + (size_t)tok * 64 + kbx * 8 + s8;
                     const int* q = reinterpret_cast<const int*>(bx->qs);
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) sXq[t][off + j] = q[j];
-                    sXds[s8][t] = bx->ds;
+                    if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = bx->ds;
+                    else sXds[s8][t] = __low2float(bx->ds);
                 } else {
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) sXq[t][off + j] = 0;
-                    sXds[s8][t] = __floats2half2_rn(0.0f, 0.0f);
+                    if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = __floats2half2_rn(0.0f, 0.0f);
+                    else sXds[s8][t] = 0.0f;
                 }
             }
             __syncthreads();
 
             if (m > 0) {
-                stile_kbx_mma_4x8_smem<GTYPE, 8>(base_m, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
+                if (m > 56)
+                    stile_kbx_mma_4x8_smem<GTYPE, 8, true>(base_m, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
+                else
+                    stile_kbx_mma_4x8_smem<GTYPE, 8, false>(base_m, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
             }
             __syncthreads();
         }
 
-        float* s_rg = reinterpret_cast<float*>(sXq);
-        float* s_ru = s_rg + 64 * 32;
+        // Chunked epilogue: both sub-blocks share sXq as 2 x 8 KB scratch
+        // (32 tokens x 64 floats each) so all 8 warps work concurrently.
+        float* s_sub = reinterpret_cast<float*>(sXq) + sub * 2048;
+        float* s_rg = s_sub;
+        float* s_ru = s_sub + 1024;
         float* s_rm = mat ? s_ru : s_rg;
         int r0 = rt * 16 + gid, r1 = r0 + 8;
         #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int tbase = 8 * g;
-            if (tbase >= m) break;
-            const int t0 = tbase + 2 * gth, t1 = t0 + 1;
-            s_rm[t0 * 32 + r0] = c[g][0]; s_rm[t1 * 32 + r0] = c[g][1];
-            s_rm[t0 * 32 + r1] = c[g][2]; s_rm[t1 * 32 + r1] = c[g][3];
-        }
-        __syncthreads();
-
-        for (int t = wid; t < m; t += 4) {
-            float g = s_rg[t * 32 + lane];
-            float u = s_ru[t * 32 + lane];
-            float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
-            float amax = warp_reduce_max(fabsf(v));
-            float d = amax * (1.0f / 127.0f);
-            int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
-            int sq = q;
+        for (int ch = 0; ch < 2; ++ch) {
+            if (32 * ch >= m) break;
             #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
-            block_q8_1* dst = inter_q8 + (size_t)(start + t) * 16 + blk;
-            dst->qs[lane] = (int8_t)q;
-            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sq);
+            for (int gg = 0; gg < 4; ++gg) {
+                const int g = 4 * ch + gg;
+                const int tbase = 8 * g;
+                if (tbase >= m) break;
+                const int t0 = 8 * gg + 2 * gth, t1 = t0 + 1;
+                s_rm[t0 * 32 + r0] = c[g][0]; s_rm[t1 * 32 + r0] = c[g][1];
+                s_rm[t0 * 32 + r1] = c[g][2]; s_rm[t1 * 32 + r1] = c[g][3];
+            }
+            __syncthreads();
+            int lim = min(32, m - 32 * ch);
+            for (int tl = lwid; tl < lim; tl += 4) {
+                int t = 32 * ch + tl;
+                float g = s_rg[tl * 32 + lane];
+                float u = s_ru[tl * 32 + lane];
+                float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
+                float amax = warp_reduce_max(fabsf(v));
+                float d = amax * (1.0f / 127.0f);
+                int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
+                int sq = q;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+                block_q8_1* dst = inter_q8 + (size_t)(start + t) * 16 + blk;
+                dst->qs[lane] = (int8_t)q;
+                if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sq);
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
 template<int GTYPE>
-__global__ void __launch_bounds__(128, 5) k_moe_down_s8tc_pf_stile4(
+__global__ void __launch_bounds__(256, 3) k_moe_down_s8tc_pf_stile4(
     const uint8_t* const* __restrict__ exp_ptrs,
     const int* __restrict__ tile_exp,
     const int* __restrict__ tile_start,
@@ -1400,13 +1414,16 @@ __global__ void __launch_bounds__(128, 5) k_moe_down_s8tc_pf_stile4(
     size_t dn_off
 ) {
     int n_tiles = n_tiles_ptr[0];
-    int blk     = blockIdx.x;
-    int tid     = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    int gid     = lane >> 2, gth = lane & 3;
-    int rt      = wid; // 4x16 row quarters => 64 output rows per block
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int gid = lane >> 2, gth = lane & 3;
+    int sub  = wid >> 2;     // 0/1: two 64-row blocks share the staged X tile
+    int lwid = wid & 3;
+    int rt   = lwid;         // 4x16 row quarters => 64 output rows per sub-block
+    int blk  = blockIdx.x * 2 + sub;
 
-    __shared__ __align__(16) int   sXq[64][68];
-    __shared__ __align__(16) half2 sXds[8][64];
+    __shared__ __align__(16) int sXq[64][68];
+    using XdsT = typename stile_xds_t<GTYPE>::type;
+    __shared__ __align__(16) XdsT sXds[8][64];
 
     for (int tidx = blockIdx.y; tidx < n_tiles; tidx += gridDim.y) {
         int exp_id = tile_exp[tidx];
@@ -1421,8 +1438,8 @@ __global__ void __launch_bounds__(128, 5) k_moe_down_s8tc_pf_stile4(
 
         for (int kbx = 0; kbx < 2; ++kbx) {
             #pragma unroll
-            for (int rep = 0; rep < 4; ++rep) {
-                int idx = tid + rep * 128;
+            for (int rep = 0; rep < 2; ++rep) {
+                int idx = tid + rep * 256;
                 int t   = idx >> 3;
                 int s8  = idx & 7;
                 int off = s8 * 8;
@@ -1431,45 +1448,57 @@ __global__ void __launch_bounds__(128, 5) k_moe_down_s8tc_pf_stile4(
                     const int* q = reinterpret_cast<const int*>(bx->qs);
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) sXq[t][off + j] = q[j];
-                    sXds[s8][t] = bx->ds;
+                    if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = bx->ds;
+                    else sXds[s8][t] = __low2float(bx->ds);
                 } else {
                     #pragma unroll
                     for (int j = 0; j < 8; ++j) sXq[t][off + j] = 0;
-                    sXds[s8][t] = __floats2half2_rn(0.0f, 0.0f);
+                    if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = __floats2half2_rn(0.0f, 0.0f);
+                    else sXds[s8][t] = 0.0f;
                 }
             }
             __syncthreads();
 
             if (m > 0) {
-                stile_kbx_mma_4x8_smem<GTYPE, 8>(base, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
+                if (m > 56)
+                    stile_kbx_mma_4x8_smem<GTYPE, 8, true>(base, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
+                else
+                    stile_kbx_mma_4x8_smem<GTYPE, 8, false>(base, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
             }
             __syncthreads();
         }
 
-        float* s_r = reinterpret_cast<float*>(sXq);
+        // Chunked epilogue: both sub-blocks share sXq as 2 x 8 KB scratch
+        // (32 tokens x 64 floats each) so all 8 warps work concurrently.
+        float* s_r = reinterpret_cast<float*>(sXq) + sub * 2048;
         int r0 = rt * 16 + gid, r1 = r0 + 8;
         #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int tbase = 8 * g;
-            if (tbase >= m) break;
-            const int t0 = tbase + 2 * gth, t1 = t0 + 1;
-            s_r[t0 * 64 + r0] = c[g][0]; s_r[t1 * 64 + r0] = c[g][1];
-            s_r[t0 * 64 + r1] = c[g][2]; s_r[t1 * 64 + r1] = c[g][3];
+        for (int ch = 0; ch < 2; ++ch) {
+            if (32 * ch >= m) break;
+            #pragma unroll
+            for (int gg = 0; gg < 4; ++gg) {
+                const int g = 4 * ch + gg;
+                const int tbase = 8 * g;
+                if (tbase >= m) break;
+                const int t0 = 8 * gg + 2 * gth, t1 = t0 + 1;
+                s_r[t0 * 64 + r0] = c[g][0]; s_r[t1 * 64 + r0] = c[g][1];
+                s_r[t0 * 64 + r1] = c[g][2]; s_r[t1 * 64 + r1] = c[g][3];
+            }
+            __syncthreads();
+            int lim = min(32, m - 32 * ch);
+            for (int tl = lwid; tl < lim; tl += 4) {
+                int t = 32 * ch + tl;
+                int pos = start + t;
+                int tok = sorted_tok[pos], slot = sorted_slot[pos];
+                float tw = topk_w[(size_t)tok * 8 + slot];
+                half* dst = reinterpret_cast<half*>(moe_part8) + ((size_t)tok * 8 + slot) * 2048 + blk * 64;
+                dst[lane]      = __float2half(s_r[tl * 64 + lane]      * tw);
+                dst[lane + 32] = __float2half(s_r[tl * 64 + lane + 32] * tw);
+            }
+            __syncthreads();
         }
-        __syncthreads();
-
-        for (int t = wid; t < m; t += 4) {
-            int pos = start + t;
-            int tok = sorted_tok[pos], slot = sorted_slot[pos];
-            float tw = topk_w[(size_t)tok * 8 + slot];
-            half* dst = reinterpret_cast<half*>(moe_part8) + ((size_t)tok * 8 + slot) * 2048 + blk * 64;
-            dst[lane]      = __float2half(s_r[t * 64 + lane]      * tw);
-            dst[lane + 32] = __float2half(s_r[t * 64 + lane + 32] * tw);
-        }
-        __syncthreads();
     }
 }
-
 
 // Experimental 128-thread 2-row-group IQ3_S gate/up kernel: each warp computes
 // 32 output rows and reuses each x_q8 fragment across both row groups.

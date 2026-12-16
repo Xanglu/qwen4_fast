@@ -1,0 +1,167 @@
+[qwen4_fast_iq] PLE I/O auto: 23.4 GiB host RAM available -> direct (NVMe/page-cache staging, 0 GiB pinned PLE RAM)
+[qwen4_fast_iq] INT4 KV host offload: 1.41 GiB pinned RAM, 16384-token INT8 VRAM prefix (170.0 MiB)
+HybridPrefixCache initialized: 4 slots x 73.0 MiB = 291.8 MiB pinned RAM
+[qwen4_fast_iq] PLE table preloaded into OS RAM cache: 10.73 GiB in 4.14s (wall 4.14s)
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.72 / 8.00 GiB
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.71 / 8.00 GiB
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+----------------------------------------
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+----------------------------------------
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 57948)
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+Exception occurred during processing of request from ('127.0.0.1', 55596)
+Exception occurred during processing of request from ('127.0.0.1', 57943)
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 57949)
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 59734)
+Traceback (most recent call last):
+Traceback (most recent call last):
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+Traceback (most recent call last):
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 449, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 449, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 415, in handle_one_request
+    self.raw_requestline = self.rfile.readline(65537)
+                           ~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 449, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 415, in handle_one_request
+    self.raw_requestline = self.rfile.readline(65537)
+                           ~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socket.py", line 723, in readinto
+    return self._sock.recv_into(b)
+           ~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 415, in handle_one_request
+    self.raw_requestline = self.rfile.readline(65537)
+                           ~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socket.py", line 723, in readinto
+    return self._sock.recv_into(b)
+           ~~~~~~~~~~~~~~~~~~~~^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socket.py", line 723, in readinto
+    return self._sock.recv_into(b)
+           ~~~~~~~~~~~~~~~~~~~~^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+----------------------------------------
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+----------------------------------------
+Traceback (most recent call last):
+Traceback (most recent call last):
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socketserver.py", line 766, in __init__
+    self.handle()
+    ~~~~~~~~~~~^^
+----------------------------------------
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 449, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 449, in handle
+    self.handle_one_request()
+    ~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 415, in handle_one_request
+    self.raw_requestline = self.rfile.readline(65537)
+                           ~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socket.py", line 723, in readinto
+    return self._sock.recv_into(b)
+           ~~~~~~~~~~~~~~~~~~~~^^^
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\http\server.py", line 415, in handle_one_request
+    self.raw_requestline = self.rfile.readline(65537)
+                           ~~~~~~~~~~~~~~~~~~~^^^^^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+  File "C:\Users\Jacob\AppData\Local\Programs\Python\Python313\Lib\socket.py", line 723, in readinto
+    return self._sock.recv_into(b)
+           ~~~~~~~~~~~~~~~~~~~~^^^
+ConnectionAbortedError: [WinError 10053] An established connection was aborted by the software in your host machine
+----------------------------------------
+----------------------------------------
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.75 / 8.00 GiB
+[prefix-cache] reused=0 prefilled=6836
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.75 / 8.00 GiB
+[prefix-cache] reused=6144 prefilled=820
+[gen] thinking-budget think_budget_hit=0 budget=2048 room=256 phase1=128 close=0 phase2=6 phase2_prefill=2209 tok/s
+[gen] stream prompt=6836 comp=134 prefill=3684 tok/s decode=110.5 tok/s accept=2.69x finish=tool_calls
+[http] 127.0.0.1 - "GET /v1/telemetry HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.75 / 8.00 GiB
+[prefix-cache] reused=6144 prefilled=10112
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.76 / 8.00 GiB
+[prefix-cache] reused=14336 prefilled=2048
+[gen] thinking-budget think_budget_hit=0 budget=2048 room=256 phase1=128 close=0 phase2=38 phase2_prefill=3523 tok/s
+[gen] stream prompt=16256 comp=166 prefill=3865 tok/s decode=118.6 tok/s accept=2.59x finish=tool_calls
+[http] 127.0.0.1 - "GET /v1/telemetry HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[qwen4_fast_iq] KV prefill stage: 32768 tokens (18.0 MiB VRAM, ctx=18432)
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.74 / 8.00 GiB
+[prefix-cache] reused=14336 prefilled=17946
+[gen] stream prompt=32282 comp=94 prefill=3471 tok/s decode=103.1 tok/s accept=2.44x finish=tool_calls
+[http] 127.0.0.1 - "GET /v1/telemetry HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[qwen4_fast_iq] KV prefill stage: 65536 tokens (36.0 MiB VRAM, ctx=34816)
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.73 / 8.00 GiB
+[prefix-cache] reused=30720 prefilled=33575
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.73 / 8.00 GiB
+[prefix-cache] reused=63488 prefilled=935
+[gen] thinking-budget think_budget_hit=0 budget=2048 room=256 phase1=128 close=0 phase2=128 phase2_prefill=2166 tok/s
+[gen] stream prompt=64295 comp=256 prefill=3403 tok/s decode=112.7 tok/s accept=2.56x finish=length
+[http] 127.0.0.1 - "GET /v1/telemetry HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[qwen4_fast_iq] KV prefill stage: 131072 tokens (72.0 MiB VRAM, ctx=67584)
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.68 / 8.00 GiB
+[prefix-cache] reused=63488 prefilled=32787
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.68 / 8.00 GiB
+[prefix-cache] reused=96256 prefilled=147
+[gen] thinking-budget think_budget_hit=0 budget=2048 room=256 phase1=128 close=0 phase2=128 phase2_prefill=544 tok/s
+[gen] stream prompt=96275 comp=256 prefill=3267 tok/s decode=107.4 tok/s accept=2.25x finish=length
+[http] 127.0.0.1 - "GET /v1/telemetry HTTP/1.1" 200 -

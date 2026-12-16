@@ -1,0 +1,5 @@
+[nospec] [NOSPEC]  128 tokens | 71.9 tok/s | prefill=227.2 tok/s (ttft=0.211s) | first 16 ids: 2 2500 264 6328 6424 48927 264 4997 271 550 561 9237 49283 271 32 5010
+[dflash2] [DFLASH2] 128 tokens | 161.4 tok/s | avg_accept=3.848 | prefill=230.8 tok/s (ttft=0.208s) | first 16 ids: 2 2500 264 6328 6424 48927 264 4997 271 550 561 9237 49283 271 32 5010
+[hybrid] [HYBRID] 128 tokens | 155.1 tok/s | avg_accept=3.848 | prefill=229.1 tok/s (ttft=0.209s) | first 16 ids: 2 2500 264 6328 6424 48927 264 4997 271 550 561 9237 49283 271 32 5010
+PARITY OK: nospec == dflash2 (128 tokens 0-diff)
+PARITY OK: nospec == hybrid (128 tokens 0-diff)

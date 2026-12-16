@@ -1,0 +1,8 @@
+Packing global tensors (embed_tokens, lm_head, output_hc, PLE metadata)...
+  Packed layers 0..7 (7.6s)
+  Packed layers 0..15 (13.4s)
+  Packed layers 0..23 (20.6s)
+  Packed layers 0..31 (26.4s)
+  Packed layers 0..39 (32.9s)
+Wrote C:\Users\Jacob\.qwen4_fast\models\iq2s_abl\qwen4_iq.q4iq: 834 tensors, 12.889 GB (12.004 GiB)
+Target GGUF packing done in 34.1s

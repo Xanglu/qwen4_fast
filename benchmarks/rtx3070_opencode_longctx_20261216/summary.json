@@ -1,0 +1,83 @@
+{
+  "generated_at": "2026-12-16T12:10:17",
+  "workload": "Real OpenCode desktop agent session via tools/serve.py OpenAI chat completions (streaming, tool_calls)",
+  "total_logged_requests": 31,
+  "workload_requests": 30,
+  "prompt_tokens": {
+    "n": 30,
+    "min": 7438,
+    "median": 55426.0,
+    "mean": 56826.96666666667,
+    "max": 112042
+  },
+  "completion_tokens_total": 10639,
+  "completion_tokens_per_req": {
+    "n": 30,
+    "min": 72,
+    "median": 158.5,
+    "mean": 354.6333333333333,
+    "max": 3816
+  },
+  "prefix_reused_total": 1566720,
+  "fresh_prefilled_total": 138089,
+  "prefix_reuse_fraction": 0.9190003102986903,
+  "fresh_prefill_tps": {
+    "n": 30,
+    "min": 1119.0,
+    "median": 1205.5,
+    "mean": 1499.2333333333333,
+    "max": 3381.0
+  },
+  "fresh_prefill_tps_weighted": 1364.0330387923136,
+  "decode_tps": {
+    "n": 30,
+    "min": 93.9,
+    "median": 125.05000000000001,
+    "mean": 125.55,
+    "max": 176.7
+  },
+  "decode_tps_weighted": 126.62278874640488,
+  "avg_accept": {
+    "n": 30,
+    "min": 2.26,
+    "median": 3.14,
+    "mean": 3.2306666666666666,
+    "max": 4.56
+  },
+  "finish_counts": {
+    "stop": 2,
+    "tool_calls": 28
+  },
+  "telemetry": {
+    "status": "ok",
+    "service": "qwen4_fast",
+    "model": "qwen4-35b-a3b",
+    "backend": "iq3_xxs (kv=int4, max_seq=262144, gpu=NVIDIA GeForce RTX 3070)",
+    "track": "iq3_xxs",
+    "max_seq": 262144,
+    "mode": "hybrid",
+    "sampling_enabled": true,
+    "default_temp": 1.0,
+    "default_top_p": 0.95,
+    "default_top_k": 20,
+    "default_reasoning_effort": "high",
+    "pid": 25576,
+    "uptime_sec": 593.1,
+    "requests_total": 31,
+    "active_requests": 0,
+    "last_prompt_tokens": 112042,
+    "last_completion_tokens": 1319,
+    "last_prefill_tps": 1144.6,
+    "last_decode_tps": 176.7,
+    "last_avg_accept": 4.56,
+    "last_finish_reason": "stop",
+    "vram_used_mb": 6806,
+    "vram_total_mb": 8192,
+    "gpu_vram_used_mb": 6806,
+    "gpu_vram_total_mb": 8192,
+    "gpu_name": "NVIDIA GeForce RTX 3070",
+    "gpu_util_pct": 28,
+    "gpu_temp_c": 48,
+    "memory_type": "vram"
+  }
+}

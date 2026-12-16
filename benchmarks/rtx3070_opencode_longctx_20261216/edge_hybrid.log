@@ -1,0 +1,35 @@
+[qwen4_fast_iq] INT4 KV host offload: 1.41 GiB pinned RAM, 16384-token INT8 VRAM prefix (170.0 MiB)
+[qwen4_fast_iq] PLE table preloaded into OS RAM cache: 10.73 GiB in 4.15s (wall 4.15s)
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.77 / 8.00 GiB
+GPU: NVIDIA GeForce RTX 3070 (sm_86, 46 SMs, 8.00 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.68 GiB s8tc_packed + compact DF2-Q4 LM) in 1.14s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+PLE IQ4_NL table (10.73 GiB on disk) via Windows unpinned mmap: staging 2.2 MiB/batch, 0.00 GiB pinned RAM (0.00s)
+Experts resident: 2810/10240 (27.4% VRAM = 3.09 GiB, Hybrid-CPU+DMA RAM = 11.28 GiB, profile=yes, AVX2+AdaptCache) loaded in 8.84s
+Wave 9 Hybrid Offload ON: 8 CPU threads (AVX2+FMA exact-INT8) + 2810-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+Ready! max_seq=262144 (INT4 KV, QSA-Top2048 INT8-TC) | VRAM used: 7.50 / 8.00 GiB (0.50 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=160000, Lattice-DDTree ON)!
+=== PROMPT_IDX 0 (65 tokens) ===
+[HYBRID] 16 tokens | 205.1 tok/s | avg_accept=8.000 | prefill=239.3 tok/s (ttft=0.272s) | first 16 ids: 1345 279 8057 15339 1970 13 5546 61485 13092 1902 20480 4581 3817 47944 3808 660
+ALL_DFLASH2_IDS:1345,279,8057,15339,1970,13,5546,61485,13092,1902,20480,4581,3817,47944,3808,660
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.78 / 8.00 GiB
+=== PROMPT_IDX 1 (67 tokens) ===
+[HYBRID] 16 tokens | 287.8 tok/s | avg_accept=8.000 | prefill=298.4 tok/s (ttft=0.225s) | first 16 ids: 8057 15339 1970 13 5546 61485 13092 1902 20480 4581 3817 47944 3808 660 12351 13
+ALL_DFLASH2_IDS:8057,15339,1970,13,5546,61485,13092,1902,20480,4581,3817,47944,3808,660,12351,13
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.79 / 8.00 GiB
+=== PROMPT_IDX 2 (100 tokens) ===
+[HYBRID] 16 tokens | 289.5 tok/s | avg_accept=8.000 | prefill=489.1 tok/s (ttft=0.204s) | first 16 ids: 61485 13092 1902 20480 4581 3817 47944 3808 660 12351 13 198 760 3841 13477 37550
+ALL_DFLASH2_IDS:61485,13092,1902,20480,4581,3817,47944,3808,660,12351,13,198,760,3841,13477,37550
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.80 / 8.00 GiB
+=== PROMPT_IDX 3 (156 tokens) ===
+[HYBRID] 16 tokens | 302.2 tok/s | avg_accept=8.000 | prefill=737.0 tok/s (ttft=0.212s) | first 16 ids: 61485 13092 1902 20480 4581 3817 47944 3808 660 12351 13 198 760 3841 13477 37550
+ALL_DFLASH2_IDS:61485,13092,1902,20480,4581,3817,47944,3808,660,12351,13,198,760,3841,13477,37550
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.79 / 8.00 GiB
+=== PROMPT_IDX 4 (333 tokens) ===
+[HYBRID] 16 tokens | 257.7 tok/s | avg_accept=8.000 | prefill=1447.9 tok/s (ttft=0.230s) | first 16 ids: 12351 13 198 760 3841 13477 37550 33075 888 279 15217 5388 1345 279 8057 15339
+ALL_DFLASH2_IDS:12351,13,198,760,3841,13477,37550,33075,888,279,15217,5388,1345,279,8057,15339
+[qwen4_fast_iq] Decode scratch active: VRAM free 0.76 / 8.00 GiB
+=== PROMPT_IDX 5 (16501 tokens) ===
+[HYBRID] 16 tokens | 260.0 tok/s | avg_accept=8.000 | prefill=4096.0 tok/s (ttft=4.029s) | first 16 ids: 1345 279 8057 15339 1970 13 5546 61485 13092 1902 20480 4581 3817 47944 3808 660
+ALL_DFLASH2_IDS:1345,279,8057,15339,1970,13,5546,61485,13092,1902,20480,4581,3817,47944,3808,660

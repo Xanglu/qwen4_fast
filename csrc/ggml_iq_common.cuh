@@ -124,6 +124,13 @@ struct block_iq1_m {
 };
 static_assert(sizeof(block_iq1_m) == 56, "block_iq1_m size");
 
+struct block_iq1_s {
+    half     d;
+    uint8_t  qs[QK_K / 8];
+    uint16_t qh[QK_K / 32];
+};
+static_assert(sizeof(block_iq1_s) == 50, "block_iq1_s size");
+
 union iq1m_scale_t {
     uint16_t u16;
     half     f16;
@@ -711,6 +718,44 @@ __device__ __forceinline__ void dot256_sub8_iq1_m(
     }
 }
 
+// 13b. IQ1_S (1 super-block of 256 = 8 groups of 32, single 3-bit scale per group)
+template<int B_TOK>
+__device__ __forceinline__ void dot256_sub8_iq1_s(
+    const void* __restrict__ row_ptr, int kbx, int sub8,
+    const block_q8_1* __restrict__ x_q8, int x_stride_blk,
+    float acc[B_TOK]
+) {
+    const block_iq1_s* b = reinterpret_cast<const block_iq1_s*>(row_ptr) + kbx;
+    const int qh = (int)b->qh[sub8];
+    int g0[4], g1[4];
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int qhl = qh >> (3 * l);
+        const int grid = (int)iq1s_grid_gpu[b->qs[4 * sub8 + l] | ((qhl & 0x07) << 8)];
+        g0[l] = (grid >> 0) & 0x0F0F0F0F;
+        g1[l] = (grid >> 4) & 0x0F0F0F0F;
+    }
+    const float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+    const float sc = __half2float(b->d) * (float)(2 * ((qh >> 12) & 7) + 1);
+
+    #pragma unroll
+    for (int t = 0; t < B_TOK; ++t) {
+        const block_q8_1* bx = x_q8 + t * x_stride_blk + kbx * 8 + sub8;
+        int sumi = 0, sumy = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int u0 = get_int_b4(bx->qs, 2*l + 0);
+            const int u1 = get_int_b4(bx->qs, 2*l + 1);
+            sumy = __dp4a(u0, 0x01010101, sumy);
+            sumy = __dp4a(u1, 0x01010101, sumy);
+            sumi = __dp4a(g0[l], u0, sumi);
+            sumi = __dp4a(g1[l], u1, sumi);
+        }
+        const float inner = ((float)sumi + delta * (float)sumy) * sc;
+        acc[t] = fmaf(__low2float(bx->ds), inner, acc[t]);
+    }
+}
+
 // ============================================================================
 // Runtime-dispatched single-row 256-elem dot helper (all 13 quant types!)
 // Also supports compile-time template dispatch for zero branch overhead in hot loops.
@@ -734,6 +779,7 @@ __device__ __forceinline__ void dot256_sub8_typed(
     else if constexpr (GTYPE == GGML_TYPE_IQ2_XS)  dot256_sub8_iq2_xs<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_IQ2_XXS) dot256_sub8_iq2_xxs<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
     else if constexpr (GTYPE == GGML_TYPE_IQ1_M)   dot256_sub8_iq1_m<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
+    else if constexpr (GTYPE == GGML_TYPE_IQ1_S)   dot256_sub8_iq1_s<B_TOK>(row_ptr, kbx, sub8, x_q8, x_stride_blk, acc);
 }
 
 // ============================================================================
@@ -925,6 +971,21 @@ __device__ __forceinline__ void dequant256_warp32_to_half(
         float delta = (x->qh[2 * ib + (il >> 1)] & (0x08 << (4 * (il & 1)))) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
         uint32_t grid32[2];
         grid32[0] = iq1s_grid_gpu[x->qs[4 * ib + il] | (((x->qh[2 * ib + (il >> 1)] >> (4 * (il & 1))) & 7) << 8)];
+        grid32[1] = (grid32[0] >> 4) & 0x0F0F0F0Fu;
+        grid32[0] &= 0x0F0F0F0Fu;
+        const int8_t* q = reinterpret_cast<const int8_t*>(grid32);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            dst256[32 * ib + 8 * il + j] = __float2half(d * ((float)q[j] + delta));
+        }
+    } else if constexpr (GTYPE == GGML_TYPE_IQ1_S) {
+        const block_iq1_s* x = reinterpret_cast<const block_iq1_s*>(row_ptr) + kbx;
+        int il = lane >> 3, ib = lane & 7;
+        const int qh = (int)x->qh[ib];
+        float d = __half2float(x->d) * (float)(2 * ((qh >> 12) & 7) + 1);
+        float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+        uint32_t grid32[2];
+        grid32[0] = iq1s_grid_gpu[x->qs[4 * ib + il] | (((qh >> (3 * il)) & 7) << 8)];
         grid32[1] = (grid32[0] >> 4) & 0x0F0F0F0Fu;
         grid32[0] &= 0x0F0F0F0Fu;
         const int8_t* q = reinterpret_cast<const int8_t*>(grid32);

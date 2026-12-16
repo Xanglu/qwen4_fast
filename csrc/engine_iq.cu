@@ -12,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -499,6 +500,163 @@ __global__ void __launch_bounds__(32) k_filter_hot_tiles_iq(
     }
 }
 
+__global__ void __launch_bounds__(256) k_pf_build_groups_iq(
+    const int* __restrict__ exp_off,
+    const uint8_t* __restrict__ in_vram,
+    const int16_t* __restrict__ pred_slot,
+    const uint8_t* const* __restrict__ exp_ptrs,
+    uint8_t* const* __restrict__ stage_bases,
+    size_t bsz_a,
+    const uint8_t** __restrict__ stage_ptr_out,
+    int* __restrict__ te0, int* __restrict__ ts0, int* __restrict__ tc0, int* __restrict__ n0,
+    int* __restrict__ te1, int* __restrict__ ts1, int* __restrict__ tc1, int* __restrict__ n1,
+    int* __restrict__ te2, int* __restrict__ ts2, int* __restrict__ tc2, int* __restrict__ n2,
+    int* __restrict__ miss_exp, int* __restrict__ miss_slot, int* __restrict__ miss_cnt,
+    int* __restrict__ ovf_exp, int* __restrict__ ovf_slot, int* __restrict__ ovf_cnt,
+    int32_t* __restrict__ prompt_hits,
+    int num_experts,
+    int* __restrict__ ovf_safe_out,
+    uint32_t* __restrict__ host_flag,
+    uint32_t host_flag_seq
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    __shared__ uint8_t s_used[256];
+    __shared__ int s_free[256];
+    __shared__ int s_hits[256];
+    __shared__ int s_nfree[1];
+    __shared__ int s_nhits[1];
+    __shared__ int s_wsum[8];
+    s_used[tid] = 0;
+    __syncthreads();
+
+    uint8_t* sbase[8];
+    for (int i = 0; i < 8; ++i) sbase[i] = stage_bases[i];
+
+    int e = tid;
+    bool valid = (e < num_experts);
+    int st = 0, cnt = 0, sl = -1;
+    bool active = false, in_v = false, is_hot = false, cflag = false, sl_valid = false;
+    if (valid) {
+        st = exp_off[e];
+        cnt = exp_off[e + 1] - st;
+        active = (cnt > 0);
+        in_v = (in_vram[e] != 0);
+        sl = (int)pred_slot[e];
+        sl_valid = (sl >= 0 && sl < 256);
+        is_hot = active && (in_v || sl_valid);
+        cflag = active && !in_v && !sl_valid;
+        if (active) prompt_hits[e] += cnt;
+        if (active && !in_v && sl_valid) s_used[sl] = 1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int nf = 0, nh = 0;
+        for (int i = 0; i < 256; ++i) {
+            if (!s_used[i]) s_free[nf++] = i;
+            else            s_hits[nh++] = i;
+        }
+        s_nfree[0] = nf;
+        s_nhits[0] = nh;
+    }
+    __syncthreads();
+    const int n_free = s_nfree[0];
+
+    auto block_excl_scan = [&](int val, int& total) -> int {
+        int x = val;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int y = __shfl_up_sync(0xFFFFFFFFu, x, off);
+            if (lane >= off) x += y;
+        }
+        if (lane == 31) s_wsum[wid] = x;
+        __syncthreads();
+        if (wid == 0) {
+            int w = (lane < 8) ? s_wsum[lane] : 0;
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                int y = __shfl_up_sync(0xFFFFFFFFu, w, off);
+                if (lane >= off) w += y;
+            }
+            if (lane < 8) s_wsum[lane] = w;
+        }
+        __syncthreads();
+        int base = (wid > 0) ? s_wsum[wid - 1] : 0;
+        total = s_wsum[7];
+        int res = base + x - val;
+        __syncthreads();
+        return res;
+    };
+
+    int total_cand = 0;
+    int miss_idx = block_excl_scan(cflag ? 1 : 0, total_cand);
+    bool is_miss = cflag && (miss_idx < n_free);
+    bool is_ovf  = cflag && (miss_idx >= n_free);
+    const int n_ovf_total = (total_cand > n_free) ? (total_cand - n_free) : 0;
+    const bool ovf_safe = (n_ovf_total > 0 && n_ovf_total <= s_nhits[0]);
+    int nt = active ? ((cnt + 63) >> 6) : 0;
+
+    int totalA = 0, totalB = 0, totalC = 0;
+    int offA = block_excl_scan(is_hot  ? nt : 0, totalA);
+    int offB = block_excl_scan(is_miss ? nt : 0, totalB);
+    int offC = block_excl_scan(is_ovf  ? nt : 0, totalC);
+
+    auto stage_ptr = [&](int slot) -> const uint8_t* {
+        return sbase[slot >> 5] + (size_t)(slot & 31) * bsz_a;
+    };
+    if (valid) {
+        if (!active) {
+            stage_ptr_out[e] = exp_ptrs[e];
+        } else if (in_v) {
+            stage_ptr_out[e] = exp_ptrs[e];
+        } else if (sl_valid) {
+            stage_ptr_out[e] = stage_ptr(sl);
+        } else if (is_miss) {
+            int msl = s_free[miss_idx];
+            stage_ptr_out[e] = stage_ptr(msl);
+        } else {
+            int oi = miss_idx - n_free;
+            int osl = ovf_safe ? s_hits[oi] : oi;
+            stage_ptr_out[e] = stage_ptr(osl);
+        }
+        if (is_miss) {
+            int msl = s_free[miss_idx];
+            miss_exp[miss_idx] = e;
+            miss_slot[miss_idx] = msl;
+        } else if (is_ovf) {
+            int oi = miss_idx - n_free;
+            int osl = ovf_safe ? s_hits[oi] : oi;
+            ovf_exp[oi] = e;
+            ovf_slot[oi] = osl;
+        }
+        auto add_tiles = [&](int* te, int* ts, int* tc, int base, int& k) {
+            for (int q = 0; q < nt; ++q) {
+                int idx = base + q;
+                te[idx] = e;
+                ts[idx] = st + q * 64;
+                tc[idx] = (cnt - q * 64 < 64) ? (cnt - q * 64) : 64;
+            }
+            k += nt;
+        };
+        if (is_hot)  { int k = 0; add_tiles(te0, ts0, tc0, offA, k); }
+        if (is_miss) { int k = 0; add_tiles(te1, ts1, tc1, offB, k); }
+        if (is_ovf)  { int k = 0; add_tiles(te2, ts2, tc2, offC, k); }
+    }
+    if (tid == 0) {
+        n0[0] = totalA;
+        n1[0] = totalB;
+        n2[0] = totalC;
+        miss_cnt[0] = (total_cand < n_free) ? total_cand : n_free;
+        ovf_cnt[0] = n_ovf_total;
+        ovf_safe_out[0] = ovf_safe ? 1 : 0;
+    }
+    __syncthreads();
+    if (tid == 0 && host_flag != nullptr) {
+        __threadfence_system();
+        *(volatile uint32_t*)host_flag = host_flag_seq;
+    }
+}
+
 __global__ void __launch_bounds__(32) k_publish_pf_prep_flag(uint32_t* flag, uint32_t seq) {
     if (threadIdx.x == 0) {
         __threadfence_system();
@@ -530,7 +688,7 @@ __global__ void __launch_bounds__(256) k_gpu_keepwarm(volatile uint32_t* stop) {
 // Main Multi-Arch Qwen4 IQ Engine
 // ============================================================================
 struct Qwen4IQEngine {
-    static constexpr int PF_BUFS = 4; // quad-buffered DMA staging (hides copy/compute bubbles)
+    static constexpr int PF_BUFS = 8; // 8 buffers x 32 slots cover all cold experts per layer for prefetch
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
     cudaStream_t stream_copy = nullptr;
@@ -539,6 +697,42 @@ struct Qwen4IQEngine {
     cudaEvent_t  ev_join     = nullptr;
     cudaEvent_t  ev_dma[PF_BUFS]{};
     cudaEvent_t  ev_comp[PF_BUFS]{};
+    cudaEvent_t  ev_pf_free = nullptr, ev_pf_B = nullptr,
+                 ev_pf_C = nullptr, ev_pf_Bdone = nullptr;
+    cudaEvent_t  ev_pf_pref = nullptr, ev_pf_Adone = nullptr;
+    static constexpr int PF_PRED_MAX = 256;
+    std::vector<std::vector<int>> pf_pred_exp;
+    std::vector<int16_t> pf_pred_upload;
+    int16_t*     d_pf_pred_slot = nullptr;
+    uint8_t*     d_pf_meta = nullptr;
+    int*         d_pf_exp_off_dev = nullptr;
+    uint8_t**    d_pf_stage_bases = nullptr;
+    int*         d_pf_miss_exp = nullptr;
+    int*         d_pf_miss_slot = nullptr;
+    int*         d_pf_miss_cnt = nullptr;
+    int*         d_pf_ovf_exp = nullptr;
+    int*         d_pf_ovf_slot = nullptr;
+    int*         d_pf_ovf_cnt = nullptr;
+    int32_t*     d_pf_prompt_hits_dev = nullptr;
+    int*         h_pf_class_buf = nullptr;
+    int*         d_pf_class_buf = nullptr;
+    int*         h_pf_miss_exp_pin = nullptr;
+    int*         h_pf_miss_slot_pin = nullptr;
+    int*         h_pf_ovf_exp_pin = nullptr;
+    int*         h_pf_ovf_slot_pin = nullptr;
+    int*         h_pf_miss_cnt_pin = nullptr;
+    int*         h_pf_ovf_cnt_pin = nullptr;
+    int*         h_pf_ovf_safe_pin = nullptr;
+    int*         d_pf_ovf_safe_pin = nullptr;
+    uint32_t*    h_pf_class_flag = nullptr;
+    int*         d_pf_miss_exp_pin = nullptr;
+    int*         d_pf_miss_slot_pin = nullptr;
+    int*         d_pf_ovf_exp_pin = nullptr;
+    int*         d_pf_ovf_slot_pin = nullptr;
+    int*         d_pf_miss_cnt_pin = nullptr;
+    int*         d_pf_ovf_cnt_pin = nullptr;
+    uint32_t*    d_pf_class_flag = nullptr;
+    uint32_t     pf_class_seq = 0;
     cudaEvent_t  ev_adapt_dma = nullptr;
     cudaEvent_t  ev_stage_fork = nullptr;
     cudaEvent_t  ev_stage_join = nullptr;
@@ -574,6 +768,81 @@ struct Qwen4IQEngine {
     struct CapBucket { size_t cap = 0; std::vector<int> slots; };
     std::vector<CapBucket> cap_buckets;
     cublasHandle_t cublas_h  = nullptr;
+    cublasLtHandle_t cublasLt_h = nullptr;
+    struct LtEntry {
+        int N = 0, M = 0, K = 0;
+        cublasLtMatmulDesc_t op = nullptr;
+        cublasLtMatrixLayout_t lW = nullptr, lX = nullptr, lY = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+        size_t ws = 0;
+    };
+    std::vector<LtEntry> lt_cache;
+    bool matmul_lt_half(int N, int M, int K, const half* W, const half* X, half* Y,
+                        half al, half be, cudaStream_t st) {
+        if (cublasLt_h == nullptr) return false;
+        LtEntry* e = nullptr;
+        for (auto& x : lt_cache) {
+            if (x.N == N && x.M == M && x.K == K) { e = &x; break; }
+        }
+        if (e == nullptr) {
+            LtEntry ne;
+            ne.N = N; ne.M = M; ne.K = K;
+            if (cublasLtMatmulDescCreate(&ne.op, CUBLAS_COMPUTE_16F, CUDA_R_16F) != CUBLAS_STATUS_SUCCESS)
+                return false;
+            cublasOperation_t tr = CUBLAS_OP_T, nn = CUBLAS_OP_N;
+            cublasLtMatmulDescSetAttribute(ne.op, CUBLASLT_MATMUL_DESC_TRANSA, &tr, sizeof(tr));
+            cublasLtMatmulDescSetAttribute(ne.op, CUBLASLT_MATMUL_DESC_TRANSB, &nn, sizeof(nn));
+            cublasLtMatrixLayoutCreate(&ne.lW, CUDA_R_16F, K, N, K);
+            cublasLtMatrixLayoutCreate(&ne.lX, CUDA_R_16F, K, M, K);
+            cublasLtMatrixLayoutCreate(&ne.lY, CUDA_R_16F, N, M, N);
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            size_t wsbytes = 4ULL << 20;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsbytes, sizeof(wsbytes));
+            std::vector<cublasLtMatmulHeuristicResult_t> res(16);
+            int got = 0;
+            cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(
+                cublasLt_h, ne.op, ne.lW, ne.lX, ne.lY, ne.lY, pref, 16, res.data(), &got);
+            cublasLtMatmulPreferenceDestroy(pref);
+            if (hs != CUBLAS_STATUS_SUCCESS || got <= 0) {
+                if (ne.op) cublasLtMatmulDescDestroy(ne.op);
+                if (ne.lW) cublasLtMatrixLayoutDestroy(ne.lW);
+                if (ne.lX) cublasLtMatrixLayoutDestroy(ne.lX);
+                if (ne.lY) cublasLtMatrixLayoutDestroy(ne.lY);
+                return false;
+            }
+            int pick = 0;
+            if      (N == 12288 && K == 2048) pick = 3;
+            else if (N == 264   && K == 8192) pick = 3;
+            else if (N == 8192  && K == 2048) pick = 1;
+            else if (N == 512   && K == 2048) pick = 6;
+            else if (N == 2048  && K == 512)  pick = 2;
+            else if (N == 640   && K == 2048) pick = 4;
+            else if (N == 2048  && K == 4096) pick = 7;
+            if (pick < 0 || pick >= got) pick = 0;
+            // Ensure selected algorithm fits available workspace; fall back to any fitting result.
+            if (res[pick].workspaceSize > wsbytes) {
+                pick = -1;
+                for (int i = 0; i < got; ++i)
+                    if (res[i].workspaceSize <= wsbytes) { pick = i; break; }
+            }
+            if (pick < 0) {
+                if (ne.op) cublasLtMatmulDescDestroy(ne.op);
+                if (ne.lW) cublasLtMatrixLayoutDestroy(ne.lW);
+                if (ne.lX) cublasLtMatrixLayoutDestroy(ne.lX);
+                if (ne.lY) cublasLtMatrixLayoutDestroy(ne.lY);
+                return false;
+            }
+            ne.algo = res[pick].algo;
+            ne.ws = res[pick].workspaceSize;
+            lt_cache.push_back(ne);
+            e = &lt_cache.back();
+        }
+        cublasStatus_t stt = cublasLtMatmul(
+            cublasLt_h, e->op, &al, W, e->lW, X, e->lX, &be,
+            Y, e->lY, Y, e->lY, &e->algo, d_cublas_ws, e->ws, st);
+        return stt == CUBLAS_STATUS_SUCCESS;
+    }
     void* d_cublas_ws = nullptr;
     int max_seq = 65536;
     int max_groups = 16384;
@@ -616,6 +885,7 @@ struct Qwen4IQEngine {
     int32_t  h_step_exp_hits[NUM_LAYERS * NUM_EXPERTS]{};
     int32_t  h_pf_prompt_hits[NUM_LAYERS * NUM_EXPERTS]{};
     int      exp_vram_slot[NUM_LAYERS * NUM_EXPERTS]{};
+    std::vector<uint32_t> h_prof_cnts; // per-(layer,expert) prompt profile for prefill lookahead
     float    exp_ema[NUM_LAYERS * NUM_EXPERTS]{};
     size_t   exp_blob_size[NUM_LAYERS * NUM_EXPERTS]{};
     std::vector<int>    slot_owner;
@@ -793,6 +1063,17 @@ struct Qwen4IQEngine {
     void* d_v_cache_hi[NUM_QSA_LAYERS]{};
     half* d_k_scales_hi[NUM_QSA_LAYERS]{};
     half* d_v_scales_hi[NUM_QSA_LAYERS]{};
+    uint8_t* h_k_cache_hi[NUM_QSA_LAYERS]{};
+    uint8_t* h_v_cache_hi[NUM_QSA_LAYERS]{};
+    half* h_k_scales_hi[NUM_QSA_LAYERS]{};
+    half* h_v_scales_hi[NUM_QSA_LAYERS]{};
+    // Reusable per-layer VRAM stage for host-spilled KV during long-context prefill.
+    uint8_t* d_kv_stage = nullptr;
+    uint8_t* d_kv_stage_k = nullptr;
+    uint8_t* d_kv_stage_v = nullptr;
+    half* d_kv_stage_ks = nullptr;
+    half* d_kv_stage_vs = nullptr;
+    int kv_stage_tokens = 0;
     void** d_k_cache_hi_ptrs = nullptr;
     void** d_v_cache_hi_ptrs = nullptr;
     half** d_k_scales_hi_ptrs = nullptr;
@@ -1207,6 +1488,95 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
+    // Rebuild per-layer cold-expert slot tables after adaptive cache swaps; every
+    // currently non-resident expert gets a unique stage slot (up to PF_PRED_MAX=256)
+    // so the entire cold weight set can be prefetched behind attention/GDN compute.
+    void rebuild_pf_pred_tables(cudaStream_t st) {
+        if (!hybrid_offload || d_pf_pred_slot == nullptr) return;
+        static const int pf_pred_p = []() {
+            const char* e = std::getenv("QWEN4_PF_PRED_P");
+            int v = e ? std::atoi(e) : PF_PRED_MAX;
+            return std::max(0, std::min(PF_PRED_MAX, v));
+        }();
+        if ((int)pf_pred_exp.size() != NUM_LAYERS) pf_pred_exp.assign(NUM_LAYERS, {});
+        pf_pred_upload.assign((size_t)NUM_LAYERS * NUM_EXPERTS, (int16_t)-1);
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            pf_pred_exp[l].clear();
+            int sl = 0;
+            for (int e = 0; e < NUM_EXPERTS; ++e) {
+                if (exp_vram_slot[l * NUM_EXPERTS + e] < 0 && sl < pf_pred_p) {
+                    pf_pred_upload[(size_t)l * NUM_EXPERTS + e] = (int16_t)sl;
+                    pf_pred_exp[l].push_back(e);
+                    ++sl;
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_pf_pred_slot, pf_pred_upload.data(),
+                                   pf_pred_upload.size() * sizeof(int16_t),
+                                   cudaMemcpyHostToDevice, st));
+    }
+
+    // Stage host-spilled INT4 KV for [kv_vram_cap, end_pos) into VRAM once per QSA layer
+    // during long-context prefill so the attention kernel reads HBM instead of PCIe.
+    bool ensure_kv_stage(int need_tokens) {
+        static const bool kv_stage_enabled = []() {
+            const char* e = std::getenv("QWEN4_KV_STAGE");
+            return !(e && e[0] == '0');
+        }();
+        if (!kv_stage_enabled) return false;
+        if (!kv_offloaded || kv_mode != 2 || !kv_prefix_i8) return false;
+        if (need_tokens <= kv_vram_cap) return false;
+        if (need_tokens <= kv_stage_tokens) return true;
+        int ntok = std::max(32768, kv_stage_tokens);
+        while (ntok < need_tokens && ntok < max_seq) ntok *= 2;
+        if (ntok > max_seq) ntok = max_seq;
+        if (ntok < need_tokens) ntok = need_tokens;
+        if (d_kv_stage != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaFree(d_kv_stage));
+            d_kv_stage = d_kv_stage_k = d_kv_stage_v = nullptr;
+            d_kv_stage_ks = d_kv_stage_vs = nullptr;
+            kv_stage_tokens = 0;
+        }
+        size_t data_b = (size_t)ntok * 2 * 128;
+        size_t scale_b = (size_t)ntok * 2 * 8 * sizeof(half);
+        size_t total = 2 * data_b + 2 * scale_b;
+        void* p = nullptr;
+        if (cudaMalloc(&p, total) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        d_kv_stage = reinterpret_cast<uint8_t*>(p);
+        d_kv_stage_k = d_kv_stage;
+        d_kv_stage_v = d_kv_stage + data_b;
+        d_kv_stage_ks = reinterpret_cast<half*>(d_kv_stage + 2 * data_b);
+        d_kv_stage_vs = reinterpret_cast<half*>(d_kv_stage + 2 * data_b + scale_b);
+        kv_stage_tokens = ntok;
+        if (std::getenv("QWEN4_KV_STAGE_LOG") != nullptr) {
+            fprintf(stderr, "[qwen4_fast_iq] KV prefill stage: %d tokens (%.1f MiB VRAM, ctx=%d)\n",
+                    ntok, (double)total / 1048576.0, need_tokens);
+            fflush(stderr);
+        }
+        return true;
+    }
+
+    void stage_kv_layer(int qi, int end_pos) {
+        const int n = end_pos - kv_vram_cap;
+        if (n <= 0) return;
+        const size_t data_off = (size_t)kv_vram_cap * 2 * 128;
+        const size_t scale_off = (size_t)kv_vram_cap * 2 * 8;
+        const size_t data_bytes = (size_t)n * 2 * 128;
+        const size_t scale_bytes = (size_t)n * 2 * 8 * sizeof(half);
+        CUDA_CHECK(cudaMemcpyAsync(d_kv_stage_k + data_off, h_k_cache_hi[qi] + data_off,
+                                   data_bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv_stage_v + data_off, h_v_cache_hi[qi] + data_off,
+                                   data_bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv_stage_ks + scale_off, h_k_scales_hi[qi] + scale_off,
+                                   scale_bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv_stage_vs + scale_off, h_v_scales_hi[qi] + scale_off,
+                                   scale_bytes, cudaMemcpyHostToDevice, stream));
+    }
+
     void ensure_prefill_scratch() {
         if (!pf_scratch.allocated) {
             release_kv_pool();
@@ -1384,17 +1754,19 @@ struct Qwen4IQEngine {
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
             #undef CALL_DQ_S8H
             half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
-            CUBLAS_CHECK(cublasGemmEx(
-                cublas_h,
-                CUBLAS_OP_T, CUBLAS_OP_N,
-                W.N, B, W.K,
-                &al16,
-                W_h,  CUDA_R_16F, W.K,
-                A_h,  CUDA_R_16F, W.K,
-                &be16,
-                Y,    CUDA_R_16F, W.N,
-                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            ));
+            if (!matmul_lt_half(W.N, B, W.K, W_h, A_h, reinterpret_cast<half*>(Y), al16, be16, st)) {
+                CUBLAS_CHECK(cublasGemmEx(
+                    cublas_h,
+                    CUBLAS_OP_T, CUBLAS_OP_N,
+                    W.N, B, W.K,
+                    &al16,
+                    W_h,  CUDA_R_16F, W.K,
+                    A_h,  CUDA_R_16F, W.K,
+                    &be16,
+                    Y,    CUDA_R_16F, W.N,
+                    CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
+                ));
+            }
             if (!out_half) {
                 size_t n_y = (size_t)B * W.N;
                 k_half_to_bf16_inplace<<<(n_y + 1023) / 1024, 256, 0, st>>>(Y, n_y);
@@ -1499,6 +1871,12 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaEventCreateWithFlags(&ev_dma[i],  cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&ev_comp[i], cudaEventDisableTiming));
         }
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_free,  cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_B,     cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_C,     cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_Bdone, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_pref,  cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_Adone, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_adapt_dma, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_fork, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_join, cudaEventDisableTiming));
@@ -1519,6 +1897,7 @@ struct Qwen4IQEngine {
         if (const char* ev = std::getenv("QWEN4_GPU_COLD_PCT")) gpu_cold_pct = std::atoi(ev);
 { const char* e = std::getenv("QWEN4_CPU_HOT_EXPERTS"); if (e) cpu_hot_experts = std::max(0, std::atoi(e)); }
         CUBLAS_CHECK(cublasCreate(&cublas_h));
+        if (cublasLtCreate(&cublasLt_h) != CUBLAS_STATUS_SUCCESS) cublasLt_h = nullptr;
         CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
         CUDA_CHECK(cudaMalloc(&d_cublas_ws, 4ULL << 20));
         CUBLAS_CHECK(cublasSetWorkspace(cublas_h, d_cublas_ws, 4ULL << 20));
@@ -1668,7 +2047,7 @@ struct Qwen4IQEngine {
                 case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS:
                 case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_XXS:
-                case GGML_TYPE_IQ1_M: return true;
+                case GGML_TYPE_IQ1_M: case GGML_TYPE_IQ1_S: return true;
                 default: return false;
             }
         };
@@ -2094,6 +2473,7 @@ struct Qwen4IQEngine {
                 fclose(ef);
             }
         }
+        h_prof_cnts = prof_cnts;
         if (!loaded_prof) {
             order.clear();
             for (int e = 0; e < NUM_EXPERTS; ++e)
@@ -2274,6 +2654,22 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaHostAlloc(&h_pf_exp_off, 257 * sizeof(int), cudaHostAllocMapped));
             CUDA_CHECK(cudaHostAlloc(&h_pf_hot_buf, (3 * PF_TILE_CAP + 1) * sizeof(int), cudaHostAllocDefault));
             CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_pf_exp_off_mapped), h_pf_exp_off, 0));
+            CUDA_CHECK(cudaHostAlloc(&h_pf_class_buf, 6144, cudaHostAllocMapped));
+            memset(h_pf_class_buf, 0, 6144);
+            CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_pf_class_buf), h_pf_class_buf, 0));
+            {
+                int* hbase = h_pf_class_buf;
+                int* dbase = d_pf_class_buf;
+                h_pf_miss_exp_pin  = hbase + 0;    d_pf_miss_exp_pin  = dbase + 0;
+                h_pf_miss_slot_pin = hbase + 256;  d_pf_miss_slot_pin = dbase + 256;
+                h_pf_ovf_exp_pin   = hbase + 512;  d_pf_ovf_exp_pin   = dbase + 512;
+                h_pf_ovf_slot_pin  = hbase + 768;  d_pf_ovf_slot_pin  = dbase + 768;
+                h_pf_miss_cnt_pin  = hbase + 1024; d_pf_miss_cnt_pin  = dbase + 1024;
+                h_pf_ovf_cnt_pin   = hbase + 1025; d_pf_ovf_cnt_pin   = dbase + 1025;
+                h_pf_class_flag    = reinterpret_cast<uint32_t*>(hbase + 1026);
+                d_pf_class_flag    = reinterpret_cast<uint32_t*>(dbase + 1026);
+                h_pf_ovf_safe_pin  = hbase + 1027; d_pf_ovf_safe_pin  = dbase + 1027;
+            }
 
             uint32_t gu_t[NUM_LAYERS], dn_t[NUM_LAYERS];
             size_t gu_rb[NUM_LAYERS], dn_rb[NUM_LAYERS], up_o[NUM_LAYERS], dn_o[NUM_LAYERS];
@@ -2304,6 +2700,51 @@ struct Qwen4IQEngine {
         printf("Ready! max_seq=%d (%s KV, QSA-Top2048 INT8-TC) | VRAM used: %.2f / %.2f GiB (%.2f GiB free)\n",
                max_seq, kv_str, (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, free_b / 1073741824.0);
 
+        // Build per-layer prefill expert lookahead lists (all currently non-resident
+        // experts, enumerated into the 256 stage slots) used to prefetch cold
+        // experts behind each layer's GDN/QSA/HC compute before MoE launch.
+        pf_pred_exp.assign(NUM_LAYERS, {});
+        if (hybrid_offload) {
+            {
+                auto meta_align = [](size_t x) { return (x + 255u) & ~size_t(255u); };
+                size_t meta_sz = 0;
+                size_t o_pred_slot   = meta_sz; meta_sz += meta_align((size_t)NUM_LAYERS * NUM_EXPERTS * sizeof(int16_t));
+                size_t o_exp_off     = meta_sz; meta_sz += meta_align(257 * sizeof(int));
+                size_t o_stage_bases = meta_sz; meta_sz += meta_align(PF_BUFS * sizeof(uint8_t*));
+                size_t o_miss_exp    = meta_sz; meta_sz += meta_align(PF_PRED_MAX * sizeof(int));
+                size_t o_miss_slot   = meta_sz; meta_sz += meta_align(PF_PRED_MAX * sizeof(int));
+                size_t o_miss_cnt    = meta_sz; meta_sz += meta_align(sizeof(int));
+                size_t o_ovf_exp     = meta_sz; meta_sz += meta_align(NUM_EXPERTS * sizeof(int));
+                size_t o_ovf_slot    = meta_sz; meta_sz += meta_align(NUM_EXPERTS * sizeof(int));
+                size_t o_ovf_cnt     = meta_sz; meta_sz += meta_align(sizeof(int));
+                size_t o_prompt_hits = meta_sz; meta_sz += meta_align((size_t)NUM_LAYERS * NUM_EXPERTS * sizeof(int32_t));
+                CUDA_CHECK(cudaMalloc(&d_pf_meta, meta_sz));
+                d_pf_pred_slot  = reinterpret_cast<int16_t*>(d_pf_meta + o_pred_slot);
+                d_pf_exp_off_dev = reinterpret_cast<int*>(d_pf_meta + o_exp_off);
+                d_pf_stage_bases = reinterpret_cast<uint8_t**>(d_pf_meta + o_stage_bases);
+                d_pf_miss_exp   = reinterpret_cast<int*>(d_pf_meta + o_miss_exp);
+                d_pf_miss_slot  = reinterpret_cast<int*>(d_pf_meta + o_miss_slot);
+                d_pf_miss_cnt   = reinterpret_cast<int*>(d_pf_meta + o_miss_cnt);
+                d_pf_ovf_exp    = reinterpret_cast<int*>(d_pf_meta + o_ovf_exp);
+                d_pf_ovf_slot   = reinterpret_cast<int*>(d_pf_meta + o_ovf_slot);
+                d_pf_ovf_cnt    = reinterpret_cast<int*>(d_pf_meta + o_ovf_cnt);
+                d_pf_prompt_hits_dev = reinterpret_cast<int32_t*>(d_pf_meta + o_prompt_hits);
+                uint8_t* hb[PF_BUFS];
+                for (int i = 0; i < PF_BUFS; ++i) hb[i] = d_pf_stage[i];
+                CUDA_CHECK(cudaMemcpy(d_pf_stage_bases, hb, PF_BUFS * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemset(d_pf_prompt_hits_dev, 0, (size_t)NUM_LAYERS * NUM_EXPERTS * sizeof(int32_t)));
+                rebuild_pf_pred_tables(stream);
+            }
+        }
+        CUDA_CHECK(cudaEventRecord(ev_pf_free, stream));
+        // Request full 100 KB shared-memory carveout for high-shared prefill kernels so
+        // 3 blocks/SM (WY prep/state) fit instead of the default carveout.
+        cudaFuncSetAttribute(k_pf_gdn_wy_prep_iq, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_pf_gdn_wy_state_and_out_iq, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        // KV_MODE=3 (staged INT4 spill / long-context QSA) uses 24 KB smem; full carveout
+        // lifts residency from 2-3 to 4 blocks/SM on sm_86.
+        cudaFuncSetAttribute(k_qsa_gqa8_f16tc_iq<3>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(k_qsa_gqa8_prefill_mixed_perm, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         // Warm up cuBLAS BF16-TC + FP16-TC kernels during init() so the very first cold prefill pays ZERO JIT overhead!
         {
             float al = 1.0f, be = 0.0f;
@@ -2319,6 +2760,16 @@ struct Qwen4IQEngine {
                 CUBLAS_CHECK(cublasGemmEx(cublas_h, CUBLAS_OP_T, CUBLAS_OP_N, 12288, wb, 2048, &al16,
                     d_pf_W_bf16, CUDA_R_16F, 2048, d_pf_A_f16, CUDA_R_16F, 2048, &be16,
                     d_gdn_qkvz, CUDA_R_16F, 12288, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                // Prime cublasLt heuristic/JIT for every prefill FP16 GEMM shape.
+                half* Ww = reinterpret_cast<half*>(d_pf_W_bf16);
+                const half* Xn = reinterpret_cast<const half*>(d_normed);
+                matmul_lt_half(264,   wb, 8192, Ww, Xn, reinterpret_cast<half*>(d_hc_down_inj_f32), al16, be16, stream);
+                matmul_lt_half(12288, wb, 2048, Ww, d_pf_A_f16, reinterpret_cast<half*>(d_gdn_qkvz), al16, be16, stream);
+                matmul_lt_half(8192,  wb, 2048, Ww, Xn, reinterpret_cast<half*>(d_hyper), al16, be16, stream);
+                matmul_lt_half(512,   wb, 2048, Ww, Xn, reinterpret_cast<half*>(d_mixed), al16, be16, stream);
+                matmul_lt_half(640,   wb, 2048, Ww, Xn, reinterpret_cast<half*>(d_mixed), al16, be16, stream);
+                matmul_lt_half(2048,  wb, 4096, Ww, d_pf_A_f16, reinterpret_cast<half*>(d_mixed), al16, be16, stream);
+                matmul_lt_half(2048,  wb, 512,  Ww, Xn, reinterpret_cast<half*>(d_mixed), al16, be16, stream);
             }
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
@@ -2556,10 +3007,14 @@ struct Qwen4IQEngine {
                     size_t scale_bytes = (size_t)max_seq * 2 * 8 * sizeof(half);
                     size_t dbytes = align256(data_bytes), sbytes = align256(scale_bytes);
                     size_t o = (size_t)q * kv_host_per_layer;
-                    d_k_cache_hi[q] = kv_host_base_d + o; o += dbytes;
-                    d_v_cache_hi[q] = kv_host_base_d + o; o += dbytes;
-                    d_k_scales_hi[q] = reinterpret_cast<half*>(kv_host_base_d + o); o += sbytes;
+                    d_k_cache_hi[q] = kv_host_base_d + o;
+                    h_k_cache_hi[q] = kv_host_base_h + o; o += dbytes;
+                    d_v_cache_hi[q] = kv_host_base_d + o;
+                    h_v_cache_hi[q] = kv_host_base_h + o; o += dbytes;
+                    d_k_scales_hi[q] = reinterpret_cast<half*>(kv_host_base_d + o);
+                    h_k_scales_hi[q] = reinterpret_cast<half*>(kv_host_base_h + o); o += sbytes;
                     d_v_scales_hi[q] = reinterpret_cast<half*>(kv_host_base_d + o);
+                    h_v_scales_hi[q] = reinterpret_cast<half*>(kv_host_base_h + o);
                 }
             }
             CUDA_CHECK(cudaMalloc(&d_idx_k_grp[q], (size_t)max_groups * 128 * sizeof(int8_t)));
@@ -3154,15 +3609,17 @@ struct Qwen4IQEngine {
                 #undef CALL_DQ_HCD_H
                 half al16 = __float2half(1.0f), be16 = __float2half(0.0f);
                 half* Yh = reinterpret_cast<half*>(d_hc_down_inj_f32);
-                CUBLAS_CHECK(cublasGemmEx(
-                    cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
-                    N_eff, B, W.K,
-                    &al16,
-                    Wh, CUDA_R_16F, W.K,
-                    reinterpret_cast<const half*>(d_normed), CUDA_R_16F, W.K,
-                    &be16,
-                    Yh, CUDA_R_16F, N_eff,
-                    CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                if (!matmul_lt_half(N_eff, B, W.K, Wh, reinterpret_cast<const half*>(d_normed), Yh, al16, be16, stream)) {
+                    CUBLAS_CHECK(cublasGemmEx(
+                        cublas_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        N_eff, B, W.K,
+                        &al16,
+                        Wh, CUDA_R_16F, W.K,
+                        reinterpret_cast<const half*>(d_normed), CUDA_R_16F, W.K,
+                        &be16,
+                        Yh, CUDA_R_16F, N_eff,
+                        CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                }
                 k_hc_down_silu_q8_inj_half<<<B, 256, 0, stream>>>(Yh, d_hc_down, d_moe_inter_q8, d_inj_w, N_eff);
             } else {
                 matmul_iq(W, d_normed, need_dense_q8 ? d_q8_8192 : nullptr, d_hc_down_inj_f32, B, true, false, exact_path);
@@ -3174,9 +3631,9 @@ struct Qwen4IQEngine {
         // Wave 7: Fused 80x HC Up + Mix + Q8_1 (eliminates 80 launches + 20 MB/step d_hc_up!)
         auto run_hc_up_mix = [&](const GMat& W_up, block_q8_1* q8_out) {
             if (exact_path && W_up.is_s8tc && W_up.N == HC_DIM && W_up.K == HC_LOW_RANK) {
-                #define CALL_HC_UM_1(GT) k_hc_up_mix_q8_fused<GT, 1><<<dim3(64, (B + 7) / 8),   256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
-                #define CALL_HC_UM_2(GT) k_hc_up_mix_q8_fused<GT, 2><<<dim3(64, (B + 15) / 16), 256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
-                #define CALL_HC_UM_4(GT) k_hc_up_mix_q8_fused<GT, 4><<<dim3(64, (B + 31) / 32), 256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
+                #define CALL_HC_UM_1(GT) k_hc_up_mix_q8_fused<GT, 1><<<dim3((B + 7) / 8, 64),   256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
+                #define CALL_HC_UM_2(GT) k_hc_up_mix_q8_fused<GT, 2><<<dim3((B + 15) / 16, 64), 256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
+                #define CALL_HC_UM_4(GT) k_hc_up_mix_q8_fused<GT, 4><<<dim3((B + 31) / 32, 64), 256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
                 if      (B <= 8)  { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_1); }
                 else if (B <= 16) { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_2); }
                 else              { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_4); }
@@ -3187,10 +3644,40 @@ struct Qwen4IQEngine {
                 // Fused prefill HC-up + mix + Q8_1: consumes the Q8_256 emitted by the
                 // HC-down post-op and the FP16 normed state directly (one kernel instead of
                 // cuBLAS projection + half->bf16 cast + mix finalize).
-                #define CALL_HC_UM_PF(GT) k_hc_up_mix_q8_fused<GT, 2, true><<<dim3(64, (B + 15) / 16), 256, 0, stream>>>( \
+                static const int pf_hc_um_mode = []() {
+                    const char* e = std::getenv("QWEN4_HC_UP_MODE");
+                    return e ? std::atoi(e) : 0;
+                }();
+                if (pf_hc_um_mode == 1 && W_up.gtype == GGML_TYPE_Q8_0) {
+                    const int n_batches = (B + 15) >> 4;
+                    static const int pf_hc_um_seg = []() {
+                        const char* e = std::getenv("QWEN4_HC_UP_SEG");
+                        int v = e ? std::atoi(e) : 4;
+                        return (v >= 1 && v <= 16) ? v : 4;
+                    }();
+                    int seg = (n_batches >= 12) ? pf_hc_um_seg : ((n_batches >= 4) ? 2 : 1);
+                    k_hc_up_mix_q8_persist<<<dim3(64, seg), 256, 0, stream>>>(
+                        W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8),
+                        reinterpret_cast<const half*>(d_normed), d_mixed, q8_out, B);
+                } else {
+                static const int pf_hc_um_bt = []() {
+                    const char* e = std::getenv("QWEN4_HC_UP_BT");
+                    int v = e ? std::atoi(e) : 4;
+                    return (v == 8) ? 8 : ((v == 4) ? 4 : 2);
+                }();
+                #define CALL_HC_UM_PF2(GT) k_hc_up_mix_q8_fused<GT, 2, true><<<dim3((B + 15) / 16, 64), 256, 0, stream>>>( \
                     W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, q8_out, B)
-                DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF);
-                #undef CALL_HC_UM_PF
+                #define CALL_HC_UM_PF4(GT) k_hc_up_mix_q8_fused<GT, 4, true><<<dim3((B + 31) / 32, 64), 256, 0, stream>>>( \
+                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, q8_out, B)
+                #define CALL_HC_UM_PF8(GT) k_hc_up_mix_q8_fused<GT, 8, true><<<dim3((B + 63) / 64, 64), 256, 0, stream>>>( \
+                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, q8_out, B)
+                if      (pf_hc_um_bt == 8) { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF8); }
+                else if (pf_hc_um_bt == 4) { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF4); }
+                else                       { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF2); }
+                #undef CALL_HC_UM_PF2
+                #undef CALL_HC_UM_PF4
+                #undef CALL_HC_UM_PF8
+                }
             } else if (!exact_path && W_up.is_s8tc && W_up.K <= 4096 && d_pf_A_f16 != nullptr) {
                 matmul_hc_up_f16(W_up, B);
                 if (B <= 32) k_hc_mix_finalize_q8_f16<<<dim3(B, 4), 64, 0, stream>>>(reinterpret_cast<const half*>(d_normed), reinterpret_cast<const half*>(d_hc_up), d_mixed, q8_out);
@@ -3204,8 +3691,47 @@ struct Qwen4IQEngine {
 
         std::vector<int> h_cpu_tok_buf, h_cpu_slot_buf;
         std::vector<float> h_cpu_w_buf;
+        static const bool pf_pred_env_on = []() {
+            const char* e = std::getenv("QWEN4_PF_PRED");
+            return !(e && e[0] == '0');
+        }();
+        static const bool pf_pred_css_on = []() {
+            const char* e = std::getenv("QWEN4_CPU_SHARE");
+            return e && e[0] != '0';
+        }();
+        static const int pf_pred_css_chunk = []() {
+            const char* e = std::getenv("QWEN4_CPU_SHARE_MAX_CHUNK");
+            return e ? std::atoi(e) : 3072;
+        }();
         for (int l = l_begin; l < l_end; ++l) {
             const auto& lw = layers[l];
+            const bool pf_pred_layer = pf_pred_env_on && !exact_path && hybrid_offload && B > 64 &&
+                gtype_supports_moe_stile(lw.gu_type) && gtype_supports_moe_stile(lw.dn_type) &&
+                !(pf_pred_css_on && B <= pf_pred_css_chunk);
+            // Start layer-l predicted cold-expert prefetch at the very top of the layer so
+            // the stream_copy H2D runs behind this layer's GDN/QSA/HC compute instead of
+            // stalling MoE launch. ev_pf_free still guards reuse of the stage buffers from
+            // the previous layer's MoE; ev_pf_pref is awaited right before MoE group A.
+            if (pf_pred_layer) {
+                const size_t pbsz = lw.blob_bytes;
+                const size_t pbsz_a = align256(pbsz);
+                CUDA_CHECK(cudaStreamWaitEvent(stream_copy, ev_pf_free, 0));
+                const auto& plist = pf_pred_exp[l];
+                const int pn = (int)plist.size();
+                for (int sl = 0; sl < pn; ) {
+                    int e0 = plist[sl];
+                    if (exp_vram_slot[l * NUM_EXPERTS + e0] >= 0) { ++sl; continue; }
+                    int run = 1;
+                    while (sl + run < pn && plist[sl + run] == e0 + run &&
+                           ((sl + run) >> 5) == (sl >> 5) &&
+                           exp_vram_slot[l * NUM_EXPERTS + plist[sl + run]] < 0) ++run;
+                    uint8_t* dst = d_pf_stage[sl >> 5] + (size_t)(sl & 31) * pbsz_a;
+                    CUDA_CHECK(cudaMemcpyAsync(dst, h_exp_host_ptrs[l * NUM_EXPERTS + e0],
+                                               (size_t)run * pbsz_a, cudaMemcpyHostToDevice, stream_copy));
+                    sl += run;
+                }
+                CUDA_CHECK(cudaEventRecord(ev_pf_pref, stream_copy));
+            }
             pf_mark("start");
             sec_mark(stream);
 
@@ -3304,7 +3830,7 @@ struct Qwen4IQEngine {
                     int C_pad = n_ch * 64;
                     k_pf_gdn_conv1d_save_halo_iq<<<dim3(64, n_ch + 1), 128, 0, stream>>>(
                         reinterpret_cast<const half*>(qkvz_buf), d_gdn_conv_state[gi], d_wy_halo, B, n_ch);
-                    k_pf_gdn_conv1d_silu_par_iq<<<dim3(64, n_ch), 128, 0, stream>>>(
+                    k_pf_gdn_conv1d_silu_par_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
                         reinterpret_cast<half*>(qkvz_buf), lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
                     pf_mark("gdn_conv");
                     k_pf_gdn_wy_prep_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
@@ -3369,10 +3895,18 @@ struct Qwen4IQEngine {
                     matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw,  B, false, false, exact_path);
                     CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
                 } else {
-                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path, nullptr, attn_q_half);
-                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path);
-                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path);
-                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path);
+                    const bool qsa_reuse_a = attn_q_half &&
+                        lw.attn_k.K == lw.attn_q.K && lw.attn_v.K == lw.attn_q.K && lw.attn_idx_qk.K == lw.attn_q.K;
+                    const half* qsa_a_half = nullptr;
+                    if (qsa_reuse_a) {
+                        size_t n_a = (size_t)B * lw.attn_q.K;
+                        k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, stream>>>(d_mixed, d_pf_A_f16, n_a);
+                        qsa_a_half = d_pf_A_f16;
+                    }
+                    matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path, nullptr, attn_q_half, qsa_a_half);
+                    matmul_iq(lw.attn_k,      d_mixed, d_q8_2048, d_k_raw, B, false, false, exact_path, nullptr, false, qsa_a_half);
+                    matmul_iq(lw.attn_v,      d_mixed, d_q8_2048, d_v_raw, B, false, false, exact_path, nullptr, false, qsa_a_half);
+                    matmul_iq(lw.attn_idx_qk, d_mixed, d_q8_2048, d_idx_qk, B, false, false, exact_path, nullptr, false, qsa_a_half);
                 }
 
                 pf_mark("qsa_gemms");
@@ -3424,6 +3958,13 @@ struct Qwen4IQEngine {
                             int qb = std::min(idx_batch, B - q0);
                             int n_q8 = (qb + 7) / 8;
                             int n_sp = (n_q8 >= 4) ? 64 : 128;
+                            if (pos_ptr == nullptr) {
+                                // One block-x slice covers 32 groups (4 warps x 8 groups).
+                                // Launch only the slices the current position prefix needs.
+                                int ng_max = (pos_imm + q0 + qb + 3) >> 2;
+                                int need = (ng_max + 31) >> 5;
+                                n_sp = std::max(1, std::min(128, need));
+                            }
                             k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
                                 d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
                                 d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
@@ -3478,13 +4019,36 @@ struct Qwen4IQEngine {
                         nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, 0);
                 } else if (kv_mode == 2 && kv_prefix_i8) {
                     const bool use_pool = (kv_pool_sets > 0 && B <= 8);
-                    k_qsa_gqa8_f16tc_iq<3><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
-                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
-                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts,
-                        d_k_cache_hi[qi], d_v_cache_hi[qi], d_k_scales_hi[qi], d_v_scales_hi[qi], kv_vram_cap,
-                        use_pool ? reinterpret_cast<const uint8_t* const*>(d_kv_pool_slots + qi) : nullptr,
-                        use_pool ? reinterpret_cast<const int32_t* const*>(d_kv_tags_slots + qi) : nullptr,
-                        use_pool ? kv_pool_sets : 0);
+                    const void* k_hi_use = d_k_cache_hi[qi];
+                    const void* v_hi_use = d_v_cache_hi[qi];
+                    const half* ks_hi_use = d_k_scales_hi[qi];
+                    const half* vs_hi_use = d_v_scales_hi[qi];
+                    if (!exact_path && !is_verify && pos_ptr == nullptr && (pos_imm + B) > kv_vram_cap) {
+                        const int stage_end = pos_imm + B;
+                        if (ensure_kv_stage(stage_end)) {
+                            stage_kv_layer(qi, stage_end);
+                            k_hi_use = d_kv_stage_k;
+                            v_hi_use = d_kv_stage_v;
+                            ks_hi_use = d_kv_stage_ks;
+                            vs_hi_use = d_kv_stage_vs;
+                        }
+                    }
+                    if (!exact_path && !is_verify && pos_ptr == nullptr && qsa_packed_i8_prefill) {
+                        k_qsa_gqa8_prefill_mixed_perm<<<dim3(B, 2, 1), 128, 0, stream>>>(
+                            d_q_rot, reinterpret_cast<const int8_t*>(d_k_cache[qi]),
+                            reinterpret_cast<const int8_t*>(d_v_cache[qi]),
+                            d_k_scales[qi], d_v_scales[qi],
+                            k_hi_use, v_hi_use, ks_hi_use, vs_hi_use, kv_vram_cap,
+                            topk_arg, d_part_O, d_part_m, d_part_l, pos_imm);
+                    } else {
+                        k_qsa_gqa8_f16tc_iq<3><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                            d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                            d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts,
+                            k_hi_use, v_hi_use, ks_hi_use, vs_hi_use, kv_vram_cap,
+                            use_pool ? reinterpret_cast<const uint8_t* const*>(d_kv_pool_slots + qi) : nullptr,
+                            use_pool ? reinterpret_cast<const int32_t* const*>(d_kv_tags_slots + qi) : nullptr,
+                            use_pool ? kv_pool_sets : 0);
+                    }
                 } else {
                     k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -3521,14 +4085,16 @@ struct Qwen4IQEngine {
                     nullptr, 0.0f, lw.mhc_norm,
                     nullptr, nullptr,
                     nullptr, 0,
-                    reinterpret_cast<half*>(d_normed));
+                    reinterpret_cast<half*>(d_normed),
+                    nullptr, nullptr, nullptr, nullptr, nullptr);
             } else {
                 k_hc_combine_cvec_norm_q8_b4<false><<<B, 256, 0, stream>>>(
                     d_hyper, d_block_out, d_inj_w,
                     nullptr, 0.0f, lw.mhc_norm,
                     exact_path ? d_normed : nullptr, need_dense_q8 ? d_q8_8192 : nullptr,
                     used_sk2_out ? d_sk2_part : nullptr, used_sk2_out ? B : 0,
-                    exact_path ? nullptr : reinterpret_cast<half*>(d_normed));
+                    exact_path ? nullptr : reinterpret_cast<half*>(d_normed),
+                    nullptr, nullptr, nullptr, nullptr, nullptr);
             }
             pf_mark("hc_combine");
 
@@ -3621,7 +4187,12 @@ struct Qwen4IQEngine {
                 // Wave 12.5: 16 persistent blocks on stream_copy (saturates 25 GB/s PCIe with ZERO SM starvation of HOT MoE!)
                 CUDA_CHECK(cudaEventRecord(ev_stage_fork, stream));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_copy, ev_stage_fork, 0));
-                if (!skip_dma) k_stage_uva_cold_iq<<<16, 256, 0, stream_copy>>>(
+                static const int dec_stage_blocks = []() {
+                    const char* e = std::getenv("QWEN4_STAGE_BLOCKS");
+                    int v = e ? std::atoi(e) : 5;
+                    return std::max(1, std::min(32, v));
+                }();
+                if (!skip_dma) k_stage_uva_cold_iq<<<dec_stage_blocks, 256, 0, stream_copy>>>(
                     lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
                 CUDA_CHECK(cudaEventRecord(ev_stage_join, stream_copy));
             } else if (use_fused_rg) {
@@ -3659,17 +4230,20 @@ struct Qwen4IQEngine {
             } else {
                 bool use_wl = (!exact_path);
                 const bool pf_hybrid_offsets = (!exact_path && hybrid_offload && B > 64 && use_hyb_gu && use_hyb_dn);
+                const bool pf_pred_offsets = pf_hybrid_offsets && pf_pred_layer;
                 uint32_t pf_group_seq = 0;
                 if (!use_fused_rg && !use_hybrid_dec) {
-                    if (pf_hybrid_offsets) pf_group_seq = ++pf_prep_seq;
+                    if (pf_hybrid_offsets && !pf_pred_layer) pf_group_seq = ++pf_prep_seq;
                     k_moe_group_tokens_wl<<<1, 256, 0, stream>>>(
                         d_topk_ids, B, d_exp_cnt,
-                        pf_hybrid_offsets ? d_pf_exp_off_mapped : d_exp_off,
+                        pf_pred_offsets ? d_pf_exp_off_dev : (pf_hybrid_offsets ? d_pf_exp_off_mapped : d_exp_off),
                         d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
-                        use_wl ? d_tile_exp : nullptr, use_wl ? d_tile_start : nullptr,
-                        use_wl ? d_tile_cnt : nullptr, use_wl ? d_n_tiles : nullptr,
-                        pf_hybrid_offsets ? d_pf_prep_flag : nullptr, pf_group_seq);
-                    if (pf_hybrid_offsets) {
+                        (use_wl && !pf_pred_offsets) ? d_tile_exp : nullptr,
+                        (use_wl && !pf_pred_offsets) ? d_tile_start : nullptr,
+                        (use_wl && !pf_pred_offsets) ? d_tile_cnt : nullptr,
+                        (use_wl && !pf_pred_offsets) ? d_n_tiles : nullptr,
+                        (pf_hybrid_offsets && !pf_pred_layer) ? d_pf_prep_flag : nullptr, pf_group_seq);
+                    if (pf_hybrid_offsets && !pf_pred_layer) {
                         pf_hot_expected = ++pf_hot_seq;
                         k_filter_hot_tiles_iq<<<1, 32, 0, stream>>>(
                             d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles,
@@ -3679,7 +4253,7 @@ struct Qwen4IQEngine {
                     }
                 }
                 pf_mark("moe_router");
-                static const int moe_gu_mult = []() { const char* e = std::getenv("QWEN4_MOE_GU_MULT"); return e ? std::atoi(e) : 6; }();
+                static const int moe_gu_mult = []() { const char* e = std::getenv("QWEN4_MOE_GU_MULT"); return e ? std::atoi(e) : 8; }();
                 static const int moe_dn_mult = []() { const char* e = std::getenv("QWEN4_MOE_DN_MULT"); return e ? std::atoi(e) : 8; }();
                 int max_exp_grid = (B == 1) ? 8 : ((B <= 8) ? 64 : ((B <= 16) ? 128 : 256));
                 int gu_grid = (B == 1) ? std::max(128, num_sms * 2) : (num_sms * std::max(1, moe_gu_mult));
@@ -3769,8 +4343,92 @@ struct Qwen4IQEngine {
                     const bool cpu_share_enabled = cpu_share_env_on && hybrid_offload && (B <= cpu_share_chunk_max) &&
                                                    (B <= HYBRID_MAX_TOKENS) && (B > 64) &&
                                                    use_stile_gu && use_stile_dn;
+                    if (pf_pred_layer) {
+                        // GPU classifier builds groups/pointers and publishes miss/overflow
+                        // lists to pinned mapped memory. Group A is queued BEFORE the host
+                        // waits on the classifier flag, so the GPU never idles; misses are
+                        // then staged with DMA copy-engine memcpys overlapped with group A.
+                        const size_t bsz = lw.blob_bytes;
+                        const size_t bsz_a = align256(bsz);
+                        const uint32_t cls_seq = ++pf_class_seq;
+                        k_pf_build_groups_iq<<<1, 256, 0, stream>>>(
+                            d_pf_exp_off_dev,
+                            d_exp_in_vram + (size_t)l * NUM_EXPERTS,
+                            d_pf_pred_slot + (size_t)l * NUM_EXPERTS,
+                            lw.d_exp_ptrs, d_pf_stage_bases, bsz_a,
+                            d_pf_stage_ptrs[0],
+                            d_pf_tile_exp[0], d_pf_tile_start[0], d_pf_tile_cnt[0], d_pf_n_tiles[0],
+                            d_pf_tile_exp[1], d_pf_tile_start[1], d_pf_tile_cnt[1], d_pf_n_tiles[1],
+                            d_pf_tile_exp[2], d_pf_tile_start[2], d_pf_tile_cnt[2], d_pf_n_tiles[2],
+                            d_pf_miss_exp_pin, d_pf_miss_slot_pin, d_pf_miss_cnt_pin,
+                            d_pf_ovf_exp_pin, d_pf_ovf_slot_pin, d_pf_ovf_cnt_pin,
+                            d_pf_prompt_hits_dev + (size_t)l * NUM_EXPERTS,
+                            NUM_EXPERTS, d_pf_ovf_safe_pin, d_pf_class_flag, cls_seq);
+                        static const int pf_grid_y_override = []() {
+                            const char* e = std::getenv("QWEN4_PF_GRID_Y");
+                            return e ? std::atoi(e) : 0;
+                        }();
+                        int pf_grid_y = pf_grid_y_override > 0 ? pf_grid_y_override
+                            : ((B * TOP_K + 63 * NUM_EXPERTS) / 64);
+                        pf_grid_y = std::max(1, std::min(PF_TILE_CAP, pf_grid_y));
+                        auto launch_group = [&](int idx) {
+                            q4iq::launch_moe_gu_pf_stile4(lw.gu_type, 16, pf_grid_y, stream,
+                                d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx],
+                                d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok,
+                                d_q8_2048, d_moe_inter_q8, lw.up_off);
+                            q4iq::launch_moe_down_pf_stile4(lw.dn_type, 64, pf_grid_y, stream,
+                                d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx],
+                                d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok, d_sorted_slot,
+                                d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off);
+                        };
+                        pf_mark("moe_class");
+                        static const bool pf_dbg = std::getenv("QWEN4_PF_DEBUG") != nullptr;
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_pf_pref, 0));
+                        pf_mark("moe_g0_pre");
+                        launch_group(0);
+                        pf_mark("moe_g0");
+                        CUDA_CHECK(cudaEventRecord(ev_pf_Adone, stream));
+                        while (*(volatile uint32_t*)h_pf_class_flag != cls_seq) { YieldProcessor(); }
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        const int n_miss = h_pf_miss_cnt_pin[0];
+                        const int n_ovf  = h_pf_ovf_cnt_pin[0];
+                        if (pf_dbg) {
+                            fprintf(stderr, "[PFDBG] l=%d plist=%zu in_vram=%d miss=%d ovf=%d\n",
+                                    l, pf_pred_exp[l].size(), 0, n_miss, n_ovf);
+                            fflush(stderr);
+                        }
+                        if (n_miss > 0) {
+                            for (int i = 0; i < n_miss; ++i) {
+                                const int e  = h_pf_miss_exp_pin[i];
+                                const int sl = h_pf_miss_slot_pin[i];
+                                uint8_t* dst = d_pf_stage[sl >> 5] + (size_t)(sl & 31) * bsz_a;
+                                CUDA_CHECK(cudaMemcpyAsync(dst, h_exp_host_ptrs[l * NUM_EXPERTS + e], bsz,
+                                                           cudaMemcpyHostToDevice, stream_copy));
+                            }
+                            CUDA_CHECK(cudaEventRecord(ev_pf_B, stream_copy));
+                            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_pf_B, 0));
+                            pf_mark("moe_g1_pre");
+                            launch_group(1);
+                            pf_mark("moe_g1");
+                        }
+                        if (n_ovf > 0) {
+                            CUDA_CHECK(cudaEventRecord(ev_pf_Bdone, stream));
+                            const bool safe = (h_pf_ovf_safe_pin[0] != 0);
+                            CUDA_CHECK(cudaStreamWaitEvent(stream_copy, safe ? ev_pf_Adone : ev_pf_Bdone, 0));
+                            for (int i = 0; i < n_ovf; ++i) {
+                                const int e  = h_pf_ovf_exp_pin[i];
+                                const int sl = h_pf_ovf_slot_pin[i];
+                                uint8_t* dst = d_pf_stage[sl >> 5] + (size_t)(sl & 31) * bsz_a;
+                                CUDA_CHECK(cudaMemcpyAsync(dst, h_exp_host_ptrs[l * NUM_EXPERTS + e], bsz,
+                                                           cudaMemcpyHostToDevice, stream_copy));
+                            }
+                            CUDA_CHECK(cudaEventRecord(ev_pf_C, stream_copy));
+                            CUDA_CHECK(cudaStreamWaitEvent(stream, ev_pf_C, 0));
+                            launch_group(2);
+                            pf_mark("moe_g2");
+                        }
+                    } else {
                     const double _prep_t0 = prof_prefill ? now_sec() : 0.0;
-                    // exp_offsets lands directly in mapped pinned host memory from the group kernel.
                     while (*(volatile uint32_t*)h_pf_prep_flag != pf_group_seq) { YieldProcessor(); }
                     std::atomic_thread_fence(std::memory_order_acquire);
                     if (cpu_share_enabled) {
@@ -3834,6 +4492,33 @@ struct Qwen4IQEngine {
                     for (int i = 0; i < n_cold_all; ++i) {
                         const int e = cold_all[i];
                         if (!cpu_sel[e]) cold_list[n_cold_act++] = e;
+                    }
+                    static const bool pf_pred_log = std::getenv("QWEN4_PF_PRED_LOG") != nullptr;
+                    if (pf_pred_log) {
+                        int active_n = 0, hot_n = 0, cold_n = 0;
+                        int pred_hits[4] = {0,0,0,0};
+                        const int Ptest[4] = {64, 96, 128, 160};
+                        std::vector<int> nr;
+                        for (int e = 0; e < NUM_EXPERTS; ++e) {
+                            if (h_pf_exp_off[e + 1] > h_pf_exp_off[e]) {
+                                active_n++;
+                                if (exp_vram_slot[l * NUM_EXPERTS + e] >= 0) hot_n++; else cold_n++;
+                            }
+                            if (exp_vram_slot[l * NUM_EXPERTS + e] < 0) nr.push_back(e);
+                        }
+                        std::sort(nr.begin(), nr.end(), [&](int a, int b) {
+                            uint32_t ca = h_prof_cnts[l * NUM_EXPERTS + a];
+                            uint32_t cb = h_prof_cnts[l * NUM_EXPERTS + b];
+                            return (ca != cb) ? (ca > cb) : (a < b);
+                        });
+                        uint8_t is_act[256] = {};
+                        for (int e = 0; e < NUM_EXPERTS; ++e)
+                            if (h_pf_exp_off[e + 1] > h_pf_exp_off[e]) is_act[e] = 1;
+                        for (int pi = 0; pi < (int)nr.size(); ++pi)
+                            for (int q = 0; q < 4; ++q)
+                                if (pi < Ptest[q] && is_act[nr[pi]]) pred_hits[q]++;
+                        fprintf(stderr, "[PF-PRED] L%d active=%d hot=%d cold=%d cand=%d P64=%d P96=%d P128=%d P160=%d\n",
+                                l, active_n, hot_n, cold_n, (int)nr.size(), pred_hits[0], pred_hits[1], pred_hits[2], pred_hits[3]);
                     }
                     bool cpu_job_active = false;
                     if (n_cpu_ent > 0) {
@@ -4006,6 +4691,7 @@ struct Qwen4IQEngine {
                                 d_doorbell, d_moe_part8, n_cpu_pairs);
                         }
                     }
+                    }
                 } else {
                     // Wave 4.6/6 Prefill (B > 64, 100% VRAM): Coalesced Super-Tile & 64-Token Work-Tile Direct-INT8-TC!
                     // The non-stile kernels handle one tile per block. Each expert can waste 63 rows.
@@ -4043,6 +4729,9 @@ struct Qwen4IQEngine {
             }
             }
 
+            if (!exact_path && hybrid_offload && B > 64) {
+                CUDA_CHECK(cudaEventRecord(ev_pf_free, stream));
+            }
             if (par_shared) {
                 CUDA_CHECK(cudaStreamWaitEvent(stream, ev_join, 0));
             }
@@ -4054,28 +4743,56 @@ struct Qwen4IQEngine {
             const float* next_nw = (l + 1 < NUM_LAYERS) ? layers[l + 1].ahc_norm : w_out_hc_norm;
             const float* cvec_v  = (has_cvec && h_cvec_scales[l] != 0.0f) ? (d_cvec_dirs + (size_t)l * HIDDEN_SIZE) : nullptr;
             float cvec_s         = (cvec_v != nullptr) ? (h_cvec_scales[l] * cvec_scale_mult) : 0.0f;
-            if (moe_part8_half) {
-                if (pf_sh_half) {
-                    if (B <= 32) k_moe_reduce8_shared_iq_half2<<<dim3(B, 4), 64, 0, stream>>>(reinterpret_cast<const half*>(d_moe_part8), reinterpret_cast<const half*>(d_sh_out), d_sh_gate_f32, d_block_out);
-                    else         k_moe_reduce8_shared_iq_half2<<<B, 256, 0, stream>>>(reinterpret_cast<const half*>(d_moe_part8), reinterpret_cast<const half*>(d_sh_out), d_sh_gate_f32, d_block_out);
-                } else {
-                    if (B <= 32) k_moe_reduce8_shared_iq_half<<<dim3(B, 4), 64, 0, stream>>>(reinterpret_cast<const half*>(d_moe_part8), d_sh_out, d_sh_gate_f32, d_block_out);
-                    else         k_moe_reduce8_shared_iq_half<<<B, 256, 0, stream>>>(reinterpret_cast<const half*>(d_moe_part8), d_sh_out, d_sh_gate_f32, d_block_out);
-                }
-            } else {
-                if (B <= 32) k_moe_reduce8_shared_iq<<<dim3(B, 4), 64, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out);
-                else         k_moe_reduce8_shared_iq<<<B, 256, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out);
-            }
-            pf_mark("reduce8");
             const bool last_layer = (l + 1 >= NUM_LAYERS);
             const bool norm_as_bf16 = (exact_path || last_layer);
-            k_hc_combine_cvec_norm_q8_b4<false><<<B, 256, 0, stream>>>(
-                d_hyper, d_block_out, d_inj_w,
-                cvec_v, cvec_s, next_nw,
-                norm_as_bf16 ? d_normed : nullptr,
-                (l + 1 < NUM_LAYERS && need_dense_q8) ? d_q8_8192 : nullptr,
-                nullptr, 0,
-                norm_as_bf16 ? nullptr : reinterpret_cast<half*>(d_normed));
+            const bool fuse_moe_combine = (!exact_path && moe_part8_half && pf_sh_half && B > 32);
+            const bool fuse_moe_combine_f32 = (!moe_part8_half);
+            if (!fuse_moe_combine && !fuse_moe_combine_f32) {
+                if (moe_part8_half) {
+                    if (pf_sh_half) {
+                        if (B <= 32) k_moe_reduce8_shared_iq_half2<<<dim3(B, 4), 64, 0, stream>>>(reinterpret_cast<const half*>(d_moe_part8), reinterpret_cast<const half*>(d_sh_out), d_sh_gate_f32, d_block_out);
+                        else         k_moe_reduce8_shared_iq_half2<<<B, 256, 0, stream>>>(reinterpret_cast<const half*>(d_moe_part8), reinterpret_cast<const half*>(d_sh_out), d_sh_gate_f32, d_block_out);
+                    } else {
+                        if (B <= 32) k_moe_reduce8_shared_iq_half<<<dim3(B, 4), 64, 0, stream>>>(reinterpret_cast<const half*>(d_moe_part8), d_sh_out, d_sh_gate_f32, d_block_out);
+                        else         k_moe_reduce8_shared_iq_half<<<B, 256, 0, stream>>>(reinterpret_cast<const half*>(d_moe_part8), d_sh_out, d_sh_gate_f32, d_block_out);
+                    }
+                } else {
+                    if (B <= 32) k_moe_reduce8_shared_iq<<<dim3(B, 4), 64, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out);
+                    else         k_moe_reduce8_shared_iq<<<B, 256, 0, stream>>>(d_moe_part8, d_sh_out, d_sh_gate_f32, d_block_out);
+                }
+            }
+            pf_mark("reduce8");
+            if (fuse_moe_combine) {
+                k_hc_combine_cvec_norm_q8_b4<false, true><<<B, 256, 0, stream>>>(
+                    d_hyper, d_block_out, d_inj_w,
+                    cvec_v, cvec_s, next_nw,
+                    norm_as_bf16 ? d_normed : nullptr,
+                    (l + 1 < NUM_LAYERS && need_dense_q8) ? d_q8_8192 : nullptr,
+                    nullptr, 0,
+                    norm_as_bf16 ? nullptr : reinterpret_cast<half*>(d_normed),
+                    reinterpret_cast<const half*>(d_moe_part8),
+                    reinterpret_cast<const half*>(d_sh_out),
+                    d_sh_gate_f32, nullptr, nullptr);
+            } else if (fuse_moe_combine_f32) {
+                k_hc_combine_cvec_norm_q8_b4<false, false, true><<<B, 256, 0, stream>>>(
+                    d_hyper, d_block_out, d_inj_w,
+                    cvec_v, cvec_s, next_nw,
+                    norm_as_bf16 ? d_normed : nullptr,
+                    (l + 1 < NUM_LAYERS && need_dense_q8) ? d_q8_8192 : nullptr,
+                    nullptr, 0,
+                    norm_as_bf16 ? nullptr : reinterpret_cast<half*>(d_normed),
+                    nullptr, nullptr, d_sh_gate_f32,
+                    reinterpret_cast<const float*>(d_moe_part8), d_sh_out);
+            } else {
+                k_hc_combine_cvec_norm_q8_b4<false><<<B, 256, 0, stream>>>(
+                    d_hyper, d_block_out, d_inj_w,
+                    cvec_v, cvec_s, next_nw,
+                    norm_as_bf16 ? d_normed : nullptr,
+                    (l + 1 < NUM_LAYERS && need_dense_q8) ? d_q8_8192 : nullptr,
+                    nullptr, 0,
+                    norm_as_bf16 ? nullptr : reinterpret_cast<half*>(d_normed),
+                    nullptr, nullptr, nullptr, nullptr, nullptr);
+            }
             pf_mark("ffn");
             sec_mark(stream);
         }
@@ -4551,7 +5268,10 @@ struct Qwen4IQEngine {
     // ========================================================================
     int64_t prefill(const std::vector<int64_t>& ids, std::mt19937_64* rng = nullptr,
                     const q4_sample::TokenTracker* tracker = nullptr) {
+        const bool pft_on = std::getenv("QWEN4_PREFILL_TIMING") != nullptr;
+        const double pft0 = pft_on ? now_sec() : 0.0;
         ensure_prefill_scratch();
+        const double pft_scratch = pft_on ? now_sec() : 0.0;
         int N = (int)ids.size();
         pf_last_reused = 0;
         pf_last_prefilled = 0;
@@ -4596,7 +5316,10 @@ struct Qwen4IQEngine {
         }
         pf_exact_hits_active = false;
         if (hybrid_offload) {
+            rebuild_pf_pred_tables(stream);
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
+            if (d_pf_prompt_hits_dev != nullptr)
+                CUDA_CHECK(cudaMemsetAsync(d_pf_prompt_hits_dev, 0, sizeof(h_pf_prompt_hits), stream));
             if (N - start_pos > 0 && N - start_pos <= 64) {
                 pf_exact_hits_active = true;
                 CUDA_CHECK(cudaMemsetAsync(d_step_exp_hits, 0,
@@ -4610,6 +5333,7 @@ struct Qwen4IQEngine {
         }
         int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
+        const double pft_setup = pft_on ? now_sec() : 0.0;
         std::future<std::string> next_ple;
         for (int p = start_pos; p < N; p += pf_chunk) {
             int B = std::min(pf_chunk, N - p);
@@ -4678,6 +5402,7 @@ struct Qwen4IQEngine {
             }
         }
         pf_last_prefilled = (uint64_t)(N - start_pos);
+        const double pft_loop = pft_on ? now_sec() : 0.0;
         int64_t next_tok = 0;
         if (enable_sampling && sample_cfg.needs_topk() && rng != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -4695,6 +5420,12 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemsetAsync(d_step_exp_hits, 0,
                 (size_t)NUM_LAYERS * NUM_EXPERTS * sizeof(int32_t), stream));
         }
+        if (hybrid_offload && d_pf_prompt_hits_dev != nullptr) {
+            CUDA_CHECK(cudaMemcpy(h_step_exp_hits, d_pf_prompt_hits_dev,
+                                  sizeof(h_pf_prompt_hits), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < NUM_LAYERS * NUM_EXPERTS; ++i)
+                h_pf_prompt_hits[i] += h_step_exp_hits[i];
+        }
         if (hybrid_offload && N >= 16 && !skip_prompt_adapt) {
             // Promote this prompt's hottest cold experts into VRAM BEFORE Token 1 decode!
             static const int pf_adapt_swaps = []() {
@@ -4707,8 +5438,10 @@ struct Qwen4IQEngine {
             }();
             if (pf_adapt_swaps > 0) maybe_adapt_vram_cache(pf_adapt_swaps, pf_adapt_decay, true, false);
         }
+        const double pft_adapt = pft_on ? now_sec() : 0.0;
         // Reclaim the large prefill scratch slab for decode; graphs use dec_scratch.
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        const double pft_sync = pft_on ? now_sec() : 0.0;
         if (prof_prefill && pf_evs.size() > 1) {
             CUDA_CHECK(cudaEventSynchronize(pf_evs.back()));
             std::unordered_map<std::string, double> agg;
@@ -4729,6 +5462,14 @@ struct Qwen4IQEngine {
             pf_evs.clear(); pf_labels.clear();
         }
         release_prefill_scratch();
+        if (pft_on) {
+            const double pft_end = now_sec();
+            fprintf(stderr, "[PF-TIME] scratch=%.2f setup=%.2f loop=%.2f adapt=%.2f sync=%.2f report+release=%.2f total=%.2f ms (start=%d N=%d)\n",
+                    (pft_scratch - pft0) * 1000.0, (pft_setup - pft_scratch) * 1000.0,
+                    (pft_loop - pft_setup) * 1000.0, (pft_adapt - pft_loop) * 1000.0,
+                    (pft_sync - pft_adapt) * 1000.0, (pft_end - pft_sync) * 1000.0,
+                    (pft_end - pft0) * 1000.0, start_pos, N);
+        }
         if (ple_debug) ple_direct.stats = &ple_dec;
         return next_tok;
     }
@@ -5728,9 +6469,9 @@ int main(int argc, char** argv) {
     // 300+ MiB while browsers/compositors animate; 512 MiB fits more resident
     // experts on an idle desktop but was measured to leave 0.01 GiB free (WDDM
     // paging) once the desktop grew, so 512 is only an explicit opt-in tuning.
-    int max_seq = 262144, max_new = 128, kv_mode = -1, vram_res = 768, force_vram = 0, df_vocab = 98304;
+    int max_seq = 262144, max_new = 128, kv_mode = -1, vram_res = 768, force_vram = 0, df_vocab = 160000;
 #else
-    int max_seq = 262144, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
+    int max_seq = 262144, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 160000;
 #endif
     int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
     int pf_chunk_cli = 0;
@@ -5866,7 +6607,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "ERROR: PLE cache and lookahead require --ple-io direct\n");
         return 1;
     }
-    Qwen4IQEngine eng;
+    Qwen4IQEngine& eng = *new Qwen4IQEngine(); // heap: keep main-thread stack clear for cuBLASLt heuristics
     eng.df_vocab_limit = df_vocab;
     eng.use_tree = use_tree && (tree_temp > 0.0f);
     eng.tree_temp = tree_temp;

@@ -583,7 +583,7 @@ else
         backup_existing_binary "qwen4_fast_iq"
         nvcc -O3 -std=c++17 -Icsrc --use_fast_math \
           -gencode "arch=compute_${SM_NUM},code=sm_${SM_NUM}" \
-          csrc/engine_iq.cu -lcublas -o qwen4_fast_iq.new
+          csrc/engine_iq.cu -lcublas -lcublasLt -o qwen4_fast_iq.new
         mv -f qwen4_fast_iq.new qwen4_fast_iq
       fi
       write_state_binary_tag "local-source"

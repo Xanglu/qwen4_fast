@@ -28,7 +28,7 @@ jobs:
             -gencode arch=compute_89,code=sm_89 \
             -gencode arch=compute_90,code=sm_90 \
             -gencode arch=compute_120,code=sm_120 \
-            csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+            csrc/engine_iq.cu -lcublas -lcublasLt -o qwen4_fast_iq
           nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
             -gencode=arch=compute_120a,code=sm_120a \
             -Xcompiler -fopenmp \
@@ -65,7 +65,7 @@ jobs:
             -gencode arch=compute_89,code=sm_89 ^
             -gencode arch=compute_90,code=sm_90 ^
             -gencode arch=compute_120,code=sm_120 ^
-            csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe
+            csrc\engine_iq.cu -lcublas -lcublasLt -o qwen4_fast_iq.exe
           nvcc -O3 -std=c++17 --use_fast_math -Icsrc ^
             -gencode=arch=compute_120a,code=sm_120a ^
             csrc\engine.cu -o qwen4_fast.exe -lcudart -lcublasLt

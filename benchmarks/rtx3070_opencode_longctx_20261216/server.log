@@ -1,0 +1,26 @@
+[serve] Reserved http://127.0.0.1:8080 — loading tokenizer from C:\Users\Jacob\.qwen4_fast\models\tokenizer-compat...
+[serve] Starting engine: 'C:\Users\Jacob\Projects\qwen4-3070\qwen4_fast_iq.exe' --model 'C:\Users\Jacob\.qwen4_fast\models\iq3_xxs\qwen4_iq.q4iq' --ple-gguf 'C:\Users\Jacob\.qwen4_fast\models\iq3_xxs\Qwen4-35B-A3B-ngram-IQ4_NL.gguf' --dflash 'C:\Users\Jacob\.qwen4_fast\models\iq3_xxs\dflash2_q4.q4iq' --max-seq 262144 --kv int4 --serve-stdin --expert-profile 'C:\Users\Jacob\Projects\qwen4-3070\profiles\expert_profile_q4ep.bin' --allow-sampling --prefix-cache-slots 4
+[engine] GPU: NVIDIA GeForce RTX 3070 (sm_86, 46 SMs, 8.00 GiB VRAM)
+[engine] embed_tokens (0.95 GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)
+[engine] Loaded dense weights (0.20 GiB raw + 1.68 GiB s8tc_packed + compact DF2-Q4 LM) in 1.08s
+[engine] Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+[engine] PLE IQ4_NL table (10.73 GiB on disk) via Windows unpinned mmap: staging 2.2 MiB/batch, 0.00 GiB pinned RAM (0.00s)
+[engine] Experts resident: 2803/10240 (27.4% VRAM = 3.08 GiB, Hybrid-CPU+DMA RAM = 11.28 GiB, profile=yes, AVX2+AdaptCache) loaded in 8.97s
+[engine] Wave 9 Hybrid Offload ON: 8 CPU threads (AVX2+FMA exact-INT8) + 2803-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+[engine] Ready! max_seq=262144 (INT4 KV, QSA-Top2048 INT8-TC) | VRAM used: 7.47 / 8.00 GiB (0.53 GiB free)
+[engine] CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=2048, commit[1..8], DFlash2+Verify mega, df_vocab=160000, Lattice-DDTree ON)!
+[serve] Engine caps: delta_prompt sample_penalties (cancel=off, delta_prompt=on, penalties=on)
+[serve] Engine READY (weights resident in VRAM).
+
+=== qwen4_fast ready ===
+  Chat UI  : http://127.0.0.1:8080
+  API / v1 : http://127.0.0.1:8080/v1
+  Telemetry: http://127.0.0.1:8080/v1/telemetry
+  Model ID : qwen4-35b-a3b
+  Backend  : iq3_xxs (kv=int4, max_seq=262144, gpu=NVIDIA GeForce RTX 3070)
+  Context  : 262,144 tok · Mode: hybrid · reasoning=high
+  Sampling : GEN_S (Qwen4 default temp=1.0/0.7, top_p=0.95, top_k=20)
+  Cache    : HybridPrefixCache (4 slots)
+  Thinking : budget 2,048 tok per reply, then a forced close
+  Guard    : Thinking-loop guard ON (auto-closes degenerate <think> cycles)
+

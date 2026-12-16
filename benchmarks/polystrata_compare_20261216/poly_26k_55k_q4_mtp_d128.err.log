@@ -1,0 +1,32 @@
+strata-poly: qwen4: PLE table from C:\Users\Jacob\Documents\Strata\Models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf (Q8_0, 160003584 rows, 20.27 GiB, mmap)
+strata-poly: Qwen4 PLE gather pool: 32 threads (STRATA_PLE_THREADS)
+strata-poly: STRATA_POLY_TRIM_STACK: cuobjdump absent at build time; keeping GPU stack limit 1024 B/thread
+strata-poly: STRATA_POLY_WIDE_MMA=1: wide masked-MMA MMVQ active (8-blk cp.async Q8_0 + ncols>8 Q8_0/Q6_K/Q5_K/Q4_K)
+strata-poly: qwen4: repacked 120 Q8_0 dense tensors -> q8_planes in-place (127.5 MiB weights, 0 MiB extra VRAM)
+strata-poly: DenseTc: 100.6 MiB of prompt scratch kept
+strata-poly: Qwen4 q4_0 KV cache: 576 bytes a row (288 K + 288 V)
+strata-poly: qwen4: GDN read-only verify active (30 layers, max_rows=15, 28.7 MiB stash; up to 379 MiB snapshots eliminated)
+strata-poly: Qwen4 STRATA_GDN_MMA: prefill through chunked GDN MMA (sigmoid gate)
+strata-poly: auto-loaded built-in expert profile C:\Users\Jacob\.polystrata_bench\engine\profiles\qwen4exp-40x256.prof
+strata-poly: post-cache VRAM audit: +80 MiB (graphs=48 MiB, draft=32 MiB) -> effective reserve 592 MiB
+strata-poly: VRAM pool: 3994 MiB claimed for the run (the card had 4587 MiB free; margin left outside it 512 MiB, under the OS's budget for this process; the most the model can use: 17781 MiB)
+strata-poly: STRATA_POLY_TRIM_STACK: PCIe H2D probe 25.6 GB/s -> expert swaps 33 (base 64)
+strata-poly: the 9445 experts outside VRAM in 9.0 GiB of pinned memory in 14.8 s (direct I/O cache-less, direct=0.0 MiB, bounce=9059.5 MiB)
+strata-poly: a token's experts the card lacks: 50.7 MiB by the profile, 2.06 ms at 25.8 GB/s; routed on the host, 40 round trips of 15 us, 0.58 ms: routed on the host
+strata-poly: loaded in 22.3 s; 4298 of 10496 routed experts in VRAM (3.9 GiB), 8 CPU threads
+strata-poly: MTP window 8 (cumulative confidence threshold 0.47)
+strata-poly: ready for requests (context 262144); an engine that waits for one uses no CPU
+strata-poly: VRAM pressure guard: dxgi=6658/6839 MiB cuda_free=181 MiB -> arena=3918 MiB vpool=0 MiB released=76 MiB
+strata-poly: the expert cache 4298 -> 4248 experts (3.83 GiB) for the VRAM free now, 256 MiB left
+strata serve: prompt 26000 tokens = 0 reused + 26000 read in 11342 ms (2292.3 tok/s), 128 generated in 658 ms (194.6 tok/s), drafts accepted 119 of 119
+strata serve: prompt 28048 tokens = 25999 reused + 2049 read in 1681 ms (1219.2 tok/s), 128 generated in 586 ms (218.3 tok/s), drafts accepted 119 of 119
+strata-poly: VRAM pressure guard: dxgi=6556/6768 MiB cuda_free=212 MiB -> arena=3110 MiB vpool=264 MiB released=44 MiB
+strata-poly: the expert cache 3416 -> 3416 experts (3.04 GiB) for the VRAM free now, 256 MiB left
+strata serve: prompt 55000 tokens = 22528 reused + 32472 read in 13861 ms (2342.7 tok/s), 128 generated in 604 ms (211.8 tok/s), drafts accepted 119 of 119
+strata-poly: VRAM pressure guard: dxgi=6528/6783 MiB cuda_free=255 MiB -> arena=2538 MiB vpool=306 MiB released=2 MiB
+strata-poly: the expert cache 2776 -> 2776 experts (2.48 GiB) for the VRAM free now, 293 MiB left
+strata-poly: VRAM pressure guard: dxgi=6526/6760 MiB cuda_free=234 MiB -> arena=2536 MiB vpool=286 MiB released=22 MiB
+strata serve: prompt 57048 tokens = 54999 reused + 2049 read in 1707 ms (1200.5 tok/s), 128 generated in 669 ms (191.3 tok/s), drafts accepted 118 of 119
+strata-poly: 103526 of 166096 prompt tokens were not read again (62.3%); 0 conversations parked in 0 MiB, 0 pushed out; 302 MiB of VRAM free at the end
+strata-poly: the engine ends (exit code 0)
+strata-poly: async swap ranker: 0 hits, 41 misses
