@@ -2416,6 +2416,10 @@ __global__ void __launch_bounds__(32) k_adapt_wait_progress_iq(int* progress, in
         __threadfence();
     }
 }
+__global__ void __launch_bounds__(256) k_acc_topk8_hits_iq(const int* topk_ids, int n, int* hits) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) atomicAdd(&hits[topk_ids[i]], 1u);
+}
 __global__ void __launch_bounds__(32) k_adapt_set_flag_iq(int* flags, int layer, int seq) {
     if (threadIdx.x == 0) {
         __threadfence();

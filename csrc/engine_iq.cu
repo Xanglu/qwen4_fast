@@ -497,6 +497,8 @@ struct Qwen4IQEngine {
     int          uva_cold_min = 2;
     int          gpu_cold_pct = 50;
     int          cpu_hot_experts = 0;
+    bool         pf_exact_hits_active = false;
+    bool         skip_prompt_adapt = false;
     const uint8_t** d_dec_exp_ptrs = nullptr;
     const uint8_t** d_exp_ptr_slab = nullptr;
     int*         d_gpu_cold_ids    = nullptr;
@@ -947,9 +949,12 @@ struct Qwen4IQEngine {
             if (wy_enabled) ALLOC_SC(pf_A_f16, half*, (size_t)C * 4096 * sizeof(half));
         }
         if (has_dflash) {
-            ALLOC_SC(df_taps, __nv_bfloat16*, (size_t)C * 10240 * sizeof(__nv_bfloat16));
-            ALLOC_SC(df_ctx_h, __nv_bfloat16*, (size_t)C * 2048 * sizeof(__nv_bfloat16));
-            ALLOC_SC(df_ctx_kv, __nv_bfloat16*, (size_t)C * 512 * sizeof(__nv_bfloat16));
+            // Prefill only commits the last DF_SLIDING_WIN tokens of each chunk into
+            // the DFlash2 context cache; keep only that window instead of C rows.
+            size_t tap_rows = (size_t)std::max(1, std::min(C, DF_SLIDING_WIN));
+            ALLOC_SC(df_taps, __nv_bfloat16*, tap_rows * 10240 * sizeof(__nv_bfloat16));
+            ALLOC_SC(df_ctx_h, __nv_bfloat16*, tap_rows * 2048 * sizeof(__nv_bfloat16));
+            ALLOC_SC(df_ctx_kv, __nv_bfloat16*, tap_rows * 512 * sizeof(__nv_bfloat16));
         }
 #undef ALLOC_SC
 
@@ -2597,7 +2602,15 @@ struct Qwen4IQEngine {
             for (int idx = 0; idx < total_e; ++idx) if (hits[idx] > max_h) max_h = hits[idx];
             h_scale = 4.0f / (float)max_h;
         }
-        const float min_admit_sc = from_prefill ? 0.50f : 0.0f;
+        static const float prefill_min_admit = []() {
+            const char* e = std::getenv("QWEN4_PREFILL_MIN_ADMIT");
+            return e ? std::stof(e) : 0.50f;
+        }();
+        static const float prefill_min_margin = []() {
+            const char* e = std::getenv("QWEN4_PREFILL_MARGIN");
+            return e ? std::stof(e) : 0.25f;
+        }();
+        const float min_admit_sc = from_prefill ? prefill_min_admit : 0.0f;
         std::vector<std::pair<float, int>> cold_cands;
         cold_cands.reserve(256);
         for (int idx = 0; idx < total_e; ++idx) {
@@ -2639,7 +2652,7 @@ struct Qwen4IQEngine {
         std::vector<AdaptOp> ops;
         if (max_swaps > 0) ops.reserve((size_t)max_swaps);
         int swaps = 0;
-        const float min_margin = from_prefill ? 0.25f : 0.45f;
+        const float min_margin = from_prefill ? prefill_min_margin : 0.45f;
         for (int ci = 0; ci < top_c && swaps < max_swaps; ++ci) {
             int c_idx = cold_cands[ci].second;
             float c_sc = cold_cands[ci].first;
@@ -3008,8 +3021,12 @@ struct Qwen4IQEngine {
             run_hc_up_mix(lw.ahc_up, need_dense_q8 ? d_q8_2048 : nullptr);
 
             // Capture DFlash2 target taps at layers {20, 24, 28, 32, 36}!
+            // Only the last DF_SLIDING_WIN rows of large prefill chunks are ever committed.
             if (has_dflash && tap_idx < DF_NUM_TAPS && l == DF_TAP_LAYERS[tap_idx]) {
-                k_df_capture_tap_iq<<<dim3(B, 8), 256, 0, stream>>>(d_mixed, d_df_taps, tap_idx);
+                int tap_off  = (B > DF_SLIDING_WIN) ? (B - DF_SLIDING_WIN) : 0;
+                int tap_rows = B - tap_off;
+                k_df_capture_tap_iq<<<dim3(tap_rows, 8), 256, 0, stream>>>(
+                    d_mixed + (size_t)tap_off * HIDDEN_SIZE, d_df_taps, tap_idx);
                 tap_idx++;
             }
 
@@ -3316,6 +3333,11 @@ struct Qwen4IQEngine {
                 k_router_topk8_1bar_iq<<<(B + 7) / 8, 256, 0, stream>>>(d_router_logits, d_topk_ids, d_topk_w, B);
                 if (d_exp_hist != nullptr && !is_verify) {
                     launch_acc_exp_hist(l, B);
+                }
+                if (!is_verify && pf_exact_hits_active) {
+                    int n_hits = B * TOP_K;
+                    k_acc_topk8_hits_iq<<<(n_hits + 255) / 256, 256, 0, stream>>>(
+                        d_topk_ids, n_hits, d_step_exp_hits + (size_t)l * NUM_EXPERTS);
                 }
             }
 
@@ -4239,8 +4261,14 @@ struct Qwen4IQEngine {
             ple_prefetch_batches = 0;
             ple_direct.stats = &ple_pf;
         }
+        pf_exact_hits_active = false;
         if (hybrid_offload) {
             memset(h_pf_prompt_hits, 0, sizeof(h_pf_prompt_hits));
+            if (N - start_pos > 0 && N - start_pos <= 64) {
+                pf_exact_hits_active = true;
+                CUDA_CHECK(cudaMemsetAsync(d_step_exp_hits, 0,
+                    (size_t)NUM_LAYERS * NUM_EXPERTS * sizeof(int32_t), stream));
+            }
         }
         // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
@@ -4304,10 +4332,10 @@ struct Qwen4IQEngine {
             else        { h_ple_prev_cpu[0] = h_ple_prev_cpu[1]; h_ple_prev_cpu[1] = ids[p]; }
             if (hybrid_offload && B <= 8) CUDA_CHECK(cudaStreamSynchronize(stream));
             if (has_dflash && p + B > df_win_start) {
-                // PR #8/#6: commit chunk tail in place via tap_row0 (overlapping D2D copy was unsafe);
-                // cap at DF_SLIDING_WIN so each chunk commits its own window tail only.
+                // Commit the chunk tail from the windowed tap buffer (last min(B, DF_SLIDING_WIN) rows).
                 int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
-                dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip);
+                int tap_off = (B > DF_SLIDING_WIN) ? (B - DF_SLIDING_WIN) : 0;
+                dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip - tap_off);
             }
             cur_pos = p + B;
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
@@ -4327,9 +4355,24 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
-        if (hybrid_offload && N >= 128) {
+        if (hybrid_offload && pf_exact_hits_active) {
+            pf_exact_hits_active = false;
+            CUDA_CHECK(cudaMemcpy(h_pf_prompt_hits, d_step_exp_hits, sizeof(h_pf_prompt_hits),
+                cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemsetAsync(d_step_exp_hits, 0,
+                (size_t)NUM_LAYERS * NUM_EXPERTS * sizeof(int32_t), stream));
+        }
+        if (hybrid_offload && N >= 16 && !skip_prompt_adapt) {
             // Promote this prompt's hottest cold experts into VRAM BEFORE Token 1 decode!
-            maybe_adapt_vram_cache(192, 0.60f, true, false);
+            static const int pf_adapt_swaps = []() {
+                const char* e = std::getenv("QWEN4_PREFILL_ADAPT_SWAPS");
+                return e ? std::max(0, std::atoi(e)) : 384;
+            }();
+            static const float pf_adapt_decay = []() {
+                const char* e = std::getenv("QWEN4_PREFILL_ADAPT_DECAY");
+                return e ? std::stof(e) : 0.60f;
+            }();
+            if (pf_adapt_swaps > 0) maybe_adapt_vram_cache(pf_adapt_swaps, pf_adapt_decay, true, false);
         }
         // Reclaim the large prefill scratch slab for decode; graphs use dec_scratch.
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -4903,7 +4946,25 @@ struct Qwen4IQEngine {
             }
             pool_off();
             if (profile_decode) _verify_ms = (now_sec() - _tv) * 1000.0;
-            if (sec_stamp_mode && profile_decode && (steps == 6 || steps == 16)) {
+            static const std::vector<int> stamp_steps = []() {
+                std::vector<int> v{6, 16};
+                if (const char* e = std::getenv("QWEN4_STAMP_STEPS")) {
+                    v.clear();
+                    const char* p = e;
+                    while (*p) {
+                        char* end = nullptr;
+                        long x = std::strtol(p, &end, 10);
+                        if (end == p) break;
+                        v.push_back((int)x);
+                        p = end;
+                        while (*p == ',' || *p == ' ') ++p;
+                    }
+                }
+                return v;
+            }();
+            bool want_stamp = false;
+            for (int sv : stamp_steps) if (steps == sv) { want_stamp = true; break; }
+            if (sec_stamp_mode && profile_decode && want_stamp) {
                 constexpr int MPL = 9;
                 unsigned long long hs[NUM_LAYERS * MPL + 1];
                 CUDA_CHECK(cudaMemcpy(hs, d_sec_stamps, sizeof(hs), cudaMemcpyDeviceToHost));
@@ -5042,11 +5103,11 @@ struct Qwen4IQEngine {
             if (has_dflash) df_ctx_len = cur_pos;
             steps++;
             total_acc += n_acc;
-            static const int adapt_early_swaps = []() { const char* e = std::getenv("QWEN4_ADAPT_EARLY_SWAPS"); return e ? std::atoi(e) : 256; }();
-            static const int adapt_late_swaps  = []() { const char* e = std::getenv("QWEN4_ADAPT_SWAPS"); return e ? std::atoi(e) : 128; }();
+            static const int adapt_early_swaps = []() { const char* e = std::getenv("QWEN4_ADAPT_EARLY_SWAPS"); return e ? std::atoi(e) : 128; }();
+            static const int adapt_late_swaps  = []() { const char* e = std::getenv("QWEN4_ADAPT_SWAPS"); return e ? std::atoi(e) : 64; }();
             static const int adapt_early_until = []() { const char* e = std::getenv("QWEN4_ADAPT_EARLY_UNTIL"); return e ? std::atoi(e) : 12; }();
-            static const int adapt_early_period = []() { const char* e = std::getenv("QWEN4_ADAPT_EARLY_PERIOD"); return e ? std::atoi(e) : 2; }();
-            static const int adapt_late_period  = []() { const char* e = std::getenv("QWEN4_ADAPT_LATE_PERIOD"); return e ? std::atoi(e) : 4; }();
+            static const int adapt_early_period = []() { const char* e = std::getenv("QWEN4_ADAPT_EARLY_PERIOD"); return e ? std::atoi(e) : 1; }();
+            static const int adapt_late_period  = []() { const char* e = std::getenv("QWEN4_ADAPT_LATE_PERIOD"); return e ? std::atoi(e) : 1; }();
             const bool adapt_now = (steps <= adapt_early_until)
                 ? (adapt_early_period > 0 && (steps % adapt_early_period) == 0)
                 : (adapt_late_period > 0 && (steps % adapt_late_period) == 0);
@@ -5416,8 +5477,8 @@ int main(int argc, char** argv) {
             const auto end = value.data() + value.size();
             long long n = 0;
             const auto parsed = std::from_chars(value.data(), end, n);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || n < 256 || n > 8192 || (n & (n - 1)) != 0) {
-                fprintf(stderr, "ERROR: --pf-chunk expects a power of two from 256 to 8192\n");
+            if (parsed.ec != std::errc{} || parsed.ptr != end || n < 256 || n > 16384 || (n & (n - 1)) != 0) {
+                fprintf(stderr, "ERROR: --pf-chunk expects a power of two from 256 to 16384\n");
                 return 1;
             }
             pf_chunk_cli = (int)n;
@@ -5507,6 +5568,7 @@ int main(int argc, char** argv) {
     }
     eng.ple_debug = debug && direct;
     eng.profile_decode = profile_decode;
+    eng.skip_prompt_adapt = (max_new <= 1);
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_sections) eng.profile_sections();
     if (profile_step) eng.profile_step_latency();
