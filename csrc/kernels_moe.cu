@@ -106,7 +106,10 @@ void launch_moe_down_pf_stile4(
     const int* sorted_slot, const float* topk_w, const block_q8_1* inter_q8,
     float* moe_part8, size_t dn_off)
 {
-#define CALL(GT) k_moe_down_s8tc_pf_stile4<GT><<<dim3(grid_x, grid_y), 128, 0, stream>>>( \
+    // The prefill down kernel covers 64 hidden rows per block (two former
+    // 32-row blocks), so its x grid is half the historical 64-block grid.
+    int gx = (grid_x + 1) >> 1;
+#define CALL(GT) k_moe_down_s8tc_pf_stile4<GT><<<dim3(gx, grid_y), 128, 0, stream>>>( \
     exp_ptrs, tile_exp, tile_start, tile_cnt, n_tiles_ptr, sorted_tok, sorted_slot, \
     topk_w, inter_q8, moe_part8, dn_off)
     Q4IQ_MOE_STILE_DISPATCH(gtype, CALL);

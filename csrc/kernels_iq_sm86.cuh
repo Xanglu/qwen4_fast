@@ -1466,7 +1466,8 @@ __global__ void __launch_bounds__(256) k_grouped_rmsnorm_2048_iq(
     const __nv_bfloat16* __restrict__ x,      // [B, 8192]
     const float* __restrict__ weight,         // [8192] F32 (GGUF already includes +1!)
     __nv_bfloat16* __restrict__ out,          // [B, 8192]
-    block_q8_1* __restrict__ out_q8 = nullptr // optional [B, 256]
+    block_q8_1* __restrict__ out_q8 = nullptr, // optional [B, 256]
+    half* __restrict__ out_half = nullptr     // optional FP16 normed output (prefill fast path)
 ) {
     int b = blockIdx.x;
     int s = blockIdx.y;
@@ -1510,7 +1511,17 @@ __global__ void __launch_bounds__(256) k_grouped_rmsnorm_2048_iq(
         float2 qr = __bfloat1622float2(o2[j]);
         yf[2*j] = qr.x; yf[2*j+1] = qr.y;
     }
-    reinterpret_cast<uint4*>(out + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = ov;
+    if (out_half != nullptr) {
+        half2 h2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 qr = __bfloat1622float2(o2[j]);
+            h2[j] = __floats2half2_rn(qr.x, qr.y);
+        }
+        reinterpret_cast<uint4*>(out_half + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = *reinterpret_cast<const uint4*>(h2);
+    } else {
+        reinterpret_cast<uint4*>(out + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = ov;
+    }
 
     if (out_q8 != nullptr) {
         // 4 contiguous threads (tid & 3) own 32 elements = 1 block_q8_1!
@@ -1579,6 +1590,40 @@ __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj(
     }
 }
 
+// Prefill fast path: rows 0..255 hold FP16 down projection output (padded 264),
+// rows 256..259 hold the 4 injection logits. Rounding order matches the F32 variant.
+__global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj_half(
+    const half* __restrict__ down_inj,   // [B, in_stride] FP16
+    __nv_bfloat16* __restrict__ down_bf, // [B, 256] BF16
+    block_q8_1* __restrict__ down_q8,    // [B, 8] (nullable)
+    float* __restrict__ inj_out,         // [B, 4] (nullable)
+    int in_stride = 264
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x;
+    const half* src = down_inj + (size_t)b * in_stride;
+    float v = silu_f32(__half2float(src[tid]) * 0.25f);
+    __nv_bfloat16 vb = __float2bfloat16(v);
+    down_bf[(size_t)b * 256 + tid] = vb;
+    if (down_q8 != nullptr) {
+        v = __bfloat162float(vb);
+        int lane = tid & 31;
+        int blk  = tid >> 5;
+        float amax = warp_reduce_max(fabsf(v));
+        float d = amax * (1.0f / 127.0f);
+        int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
+        int sum_q = q;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        block_q8_1* dst = down_q8 + (size_t)b * 8 + blk;
+        dst->qs[lane] = (int8_t)q;
+        if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    }
+    if (tid < 4 && inj_out != nullptr) {
+        inj_out[(size_t)b * 4 + tid] = 2.0f * sigmoid_f32(__half2float(src[256 + tid]) * 0.25f);
+    }
+}
+
 // HC Mix Finalize + inline Q8_1 quantization of mixed_out [B, 2048] -> [B, 64]
 // Grid: (B, 1) Block(256) OR (B, 4) Block(64) -> 4x higher SM occupancy, 100% bit-identical!
 __global__ void __launch_bounds__(256) k_hc_mix_finalize_q8(
@@ -1643,7 +1688,7 @@ __global__ void __launch_bounds__(256) k_hc_mix_finalize_q8(
 // Prefill variant: reads FP16 HC-up output directly (round-to-bf16 in registers,
 // bit-identical to the old half->bf16 inplace pass) and skips the extra global round-trip.
 __global__ void __launch_bounds__(256) k_hc_mix_finalize_q8_f16(
-    const __nv_bfloat16* __restrict__ normed, // [B, 8192]
+    const half* __restrict__ normed,          // [B, 8192] FP16 (exact bf16-rounded values)
     const half* __restrict__ up_out,          // [B, 8192] FP16
     __nv_bfloat16* __restrict__ mixed_out,    // [B, 2048]
     block_q8_1* __restrict__ mixed_q8         // [B, 64]
@@ -1655,12 +1700,12 @@ __global__ void __launch_bounds__(256) k_hc_mix_finalize_q8_f16(
     for (int s = 0; s < 4; ++s) {
         uint4 nv = reinterpret_cast<const uint4*>(normed + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid];
         uint4 uv = reinterpret_cast<const uint4*>(up_out + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid];
-        const __nv_bfloat162* n2 = reinterpret_cast<const __nv_bfloat162*>(&nv);
+        const half2* n2 = reinterpret_cast<const half2*>(&nv);
         const half2* u2 = reinterpret_cast<const half2*>(&uv);
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            float2 fn0 = __bfloat1622float2(n2[2*j+0]);
-            float2 fn1 = __bfloat1622float2(n2[2*j+1]);
+            float2 fn0 = __half22float2(n2[2*j+0]);
+            float2 fn1 = __half22float2(n2[2*j+1]);
             float2 fu0 = __half22float2(u2[2*j+0]);
             float2 fu1 = __half22float2(u2[2*j+1]);
             __nv_bfloat162 r0 = __floats2bfloat162_rn(fu0.x, fu0.y);
@@ -1726,7 +1771,8 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
     __nv_bfloat16* __restrict__ next_normed,      // [B, 8192]
     block_q8_1* __restrict__ next_q8,             // [B, 256]
     const float* __restrict__ block_out_sk2 = nullptr, // Wave 8: [2, B, 2048] Split-K=2 FP32 partials (0 extra launch!)
-    int sk2_B = 0
+    int sk2_B = 0,
+    half* __restrict__ next_normed_f16 = nullptr       // optional FP16 normed output (prefill fast path)
 ) {
     int b = blockIdx.x;
     int s = blockIdx.y;
@@ -1854,7 +1900,17 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
         float2 qr = __bfloat1622float2(on2[j]);
         yf[2*j] = qr.x; yf[2*j+1] = qr.y;
     }
-    reinterpret_cast<uint4*>(next_normed + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = on;
+    if (next_normed_f16 != nullptr) {
+        half2 h2[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 qr = __bfloat1622float2(on2[j]);
+            h2[j] = __floats2half2_rn(qr.x, qr.y);
+        }
+        reinterpret_cast<uint4*>(next_normed_f16 + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = *reinterpret_cast<const uint4*>(h2);
+    } else {
+        reinterpret_cast<uint4*>(next_normed + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = on;
+    }
 
     if (next_q8 != nullptr) {
         float amax = 0.0f;
@@ -1878,6 +1934,188 @@ __global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8(
         sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 1);
         sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);
         if (sub == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+    }
+}
+
+// One block per token processes all 4 HC streams, so block_out is loaded once
+// and reused in registers (saves 3/4 of its global reads). Bit-identical to
+// k_hc_combine_cvec_norm_q8 with block_out / block_out_sk2 inputs.
+template<bool BLK_HALF = false>
+__global__ void __launch_bounds__(256) k_hc_combine_cvec_norm_q8_b4(
+    __nv_bfloat16* __restrict__ hyper_io,         // [B, 8192]
+    const __nv_bfloat16* __restrict__ block_out,  // [B, 2048] (BF16 or FP16 when BLK_HALF)
+    const float* __restrict__ inj_w,              // [B, 4]
+    const float* __restrict__ cvec_dir,           // [2048] (nullable)
+    float cvec_scale,
+    const float* __restrict__ next_nw,            // [8192] F32 (nullptr to skip norm)
+    __nv_bfloat16* __restrict__ next_normed,      // [B, 8192]
+    block_q8_1* __restrict__ next_q8,             // [B, 256]
+    const float* __restrict__ block_out_sk2,      // [2, B, 2048] (nullable)
+    int sk2_B,
+    half* __restrict__ next_normed_f16            // optional FP16 normed output
+) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x; // 0..255 -> 8 dims each
+    __shared__ float smem[8];
+
+    float bf[8];
+    if (block_out_sk2 != nullptr) {
+        const float4* p0 = reinterpret_cast<const float4*>(block_out_sk2 + (size_t)b * HIDDEN_SIZE);
+        const float4* p1 = reinterpret_cast<const float4*>(block_out_sk2 + (size_t)(sk2_B + b) * HIDDEN_SIZE);
+        float4 a0 = p0[tid * 2 + 0], a1 = p0[tid * 2 + 1];
+        float4 b0 = p1[tid * 2 + 0], b1 = p1[tid * 2 + 1];
+        bf[0] = __bfloat162float(__float2bfloat16(a0.x + b0.x));
+        bf[1] = __bfloat162float(__float2bfloat16(a0.y + b0.y));
+        bf[2] = __bfloat162float(__float2bfloat16(a0.z + b0.z));
+        bf[3] = __bfloat162float(__float2bfloat16(a0.w + b0.w));
+        bf[4] = __bfloat162float(__float2bfloat16(a1.x + b1.x));
+        bf[5] = __bfloat162float(__float2bfloat16(a1.y + b1.y));
+        bf[6] = __bfloat162float(__float2bfloat16(a1.z + b1.z));
+        bf[7] = __bfloat162float(__float2bfloat16(a1.w + b1.w));
+    } else if constexpr (BLK_HALF) {
+        // Match the former half->BF16 inplace conversion bit-for-bit.
+        const half* bh = reinterpret_cast<const half*>(block_out) + (size_t)b * HIDDEN_SIZE;
+        uint4 bv = reinterpret_cast<const uint4*>(bh)[tid];
+        const half2* h2 = reinterpret_cast<const half2*>(&bv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __half22float2(h2[j]);
+            __nv_bfloat162 bb = __floats2bfloat162_rn(f.x, f.y);
+            float2 fb = __bfloat1622float2(bb);
+            bf[2*j+0] = fb.x; bf[2*j+1] = fb.y;
+        }
+    } else {
+        uint4 bv = reinterpret_cast<const uint4*>(block_out + (size_t)b * HIDDEN_SIZE)[tid];
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fb = __bfloat1622float2(b2[j]);
+            bf[2*j+0] = fb.x; bf[2*j+1] = fb.y;
+        }
+    }
+
+    const bool do_cvec = (cvec_dir != nullptr && cvec_scale != 0.0f);
+    float vf[8];
+    if (do_cvec) {
+        float4 v0 = reinterpret_cast<const float4*>(cvec_dir)[tid * 2 + 0];
+        float4 v1 = reinterpret_cast<const float4*>(cvec_dir)[tid * 2 + 1];
+        vf[0]=v0.x; vf[1]=v0.y; vf[2]=v0.z; vf[3]=v0.w;
+        vf[4]=v1.x; vf[5]=v1.y; vf[6]=v1.z; vf[7]=v1.w;
+    }
+
+    for (int s = 0; s < 4; ++s) {
+        float iw = inj_w[(size_t)b * 4 + s];
+        __nv_bfloat16* hp = hyper_io + (size_t)b * HC_DIM + s * HIDDEN_SIZE;
+        uint4 hv = reinterpret_cast<const uint4*>(hp)[tid];
+        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv);
+
+        float xf[8];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fh = __bfloat1622float2(h2[j]);
+            __nv_bfloat162 y2 = __floats2bfloat162_rn(fmaf(bf[2*j], iw, fh.x), fmaf(bf[2*j+1], iw, fh.y));
+            float2 yf = __bfloat1622float2(y2);
+            xf[2*j] = yf.x; xf[2*j+1] = yf.y;
+        }
+
+        if (do_cvec) {
+            float dp = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dp = fmaf(xf[j], vf[j], dp);
+            dp = warp_reduce_sum(dp);
+            if ((tid & 31) == 0) smem[tid >> 5] = dp;
+            __syncthreads();
+            if (tid < 8) {
+                float v = smem[tid];
+                v += __shfl_xor_sync(0xFFu, v, 4);
+                v += __shfl_xor_sync(0xFFu, v, 2);
+                v += __shfl_xor_sync(0xFFu, v, 1);
+                if (tid == 0) smem[0] = v * cvec_scale;
+            }
+            __syncthreads();
+            float proj = smem[0];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) xf[j] -= proj * vf[j];
+        }
+
+        uint4 out_h;
+        __nv_bfloat162* oh2 = reinterpret_cast<__nv_bfloat162*>(&out_h);
+        float sq = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __nv_bfloat162 y2 = __floats2bfloat162_rn(xf[2*j], xf[2*j+1]);
+            oh2[j] = y2;
+            float2 yf = __bfloat1622float2(y2);
+            xf[2*j] = yf.x; xf[2*j+1] = yf.y;
+            sq = fmaf(yf.x, yf.x, fmaf(yf.y, yf.y, sq));
+        }
+        reinterpret_cast<uint4*>(hp)[tid] = out_h;
+
+        if (next_nw != nullptr) {
+            sq = warp_reduce_sum(sq);
+            if ((tid & 31) == 0) smem[tid >> 5] = sq;
+            __syncthreads();
+            if (tid < 8) {
+                float v = smem[tid];
+                v += __shfl_xor_sync(0xFFu, v, 4);
+                v += __shfl_xor_sync(0xFFu, v, 2);
+                v += __shfl_xor_sync(0xFFu, v, 1);
+                if (tid == 0) smem[0] = rsqrtf(v * (1.0f / HIDDEN_SIZE) + RMS_NORM_EPS);
+            }
+            __syncthreads();
+            float inv = smem[0];
+
+            const float* wp = next_nw + s * HIDDEN_SIZE;
+            float4 w0 = reinterpret_cast<const float4*>(wp)[tid * 2 + 0];
+            float4 w1 = reinterpret_cast<const float4*>(wp)[tid * 2 + 1];
+            float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+
+            uint4 on;
+            __nv_bfloat162* on2 = reinterpret_cast<__nv_bfloat162*>(&on);
+            float yf[8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                on2[j] = __floats2bfloat162_rn(xf[2*j] * inv * wf[2*j], xf[2*j+1] * inv * wf[2*j+1]);
+                float2 qr = __bfloat1622float2(on2[j]);
+                yf[2*j] = qr.x; yf[2*j+1] = qr.y;
+            }
+            if (next_normed_f16 != nullptr) {
+                half2 h2o[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 qr = __bfloat1622float2(on2[j]);
+                    h2o[j] = __floats2half2_rn(qr.x, qr.y);
+                }
+                reinterpret_cast<uint4*>(next_normed_f16 + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = *reinterpret_cast<const uint4*>(h2o);
+            } else {
+                reinterpret_cast<uint4*>(next_normed + (size_t)b * HC_DIM + s * HIDDEN_SIZE)[tid] = on;
+            }
+
+            if (next_q8 != nullptr) {
+                float amax = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(yf[j]));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                float d = amax * (1.0f / 127.0f);
+                float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                int sum_q = 0, sub = tid & 3, blk = s * 64 + (tid >> 2);
+                block_q8_1* dst = next_q8 + (size_t)b * 256 + blk;
+                alignas(4) int8_t q8[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int q = max(-127, min(127, __float2int_rn(yf[j] * inv_d)));
+                    q8[j] = (int8_t)q; sum_q += q;
+                }
+                int* dq = reinterpret_cast<int*>(dst->qs + sub * 8);
+                const int* sq8 = reinterpret_cast<const int*>(q8);
+                dq[0] = sq8[0]; dq[1] = sq8[1];
+                sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 1);
+                sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, 2);
+                if (sub == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -1908,6 +2146,21 @@ __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
         dst->qs[lane] = (int8_t)q;
         if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
     }
+}
+
+// Prefill shared-expert variant: half gate/up -> half activation, preserving the
+// former half->BF16->half rounding bit-for-bit.
+__global__ void __launch_bounds__(32) k_swiglu_512_half_to_half(
+    const half* __restrict__ gate,
+    const half* __restrict__ up,
+    half* __restrict__ out_half
+) {
+    int b = blockIdx.x, blk = blockIdx.y, lane = threadIdx.x;
+    int idx = blk * 32 + lane;
+    float g = __bfloat162float(__float2bfloat16(__half2float(gate[(size_t)b * 512 + idx])));
+    float u = __bfloat162float(__float2bfloat16(__half2float(up[(size_t)b * 512 + idx])));
+    __nv_bfloat16 vb = __float2bfloat16(silu_f32(g) * u);
+    out_half[(size_t)b * 512 + idx] = __float2half_rn(__bfloat162float(vb));
 }
 
 // ============================================================================
@@ -2264,8 +2517,9 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
 // 9. QSA QKV Norm + Partial RoPE + KV Store + Group-4 Indexer Compress
 //    kv_mode: 0=BF16, 1=INT8 (block-32), 2=INT4 (block-32)
 // ============================================================================
+template<bool Q_HALF = false>
 __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
-    const __nv_bfloat16* __restrict__ q_raw,     // [B, 8192]
+    const __nv_bfloat16* __restrict__ q_raw,     // [B, 8192] (BF16 or FP16 when Q_HALF)
     const __nv_bfloat16* __restrict__ k_raw,     // [B, 512]
     const __nv_bfloat16* __restrict__ v_raw,     // [B, 512]
     const __nv_bfloat16* __restrict__ idx_qk,    // [B, 640] (0..511 Q, 512..639 K_raw)
@@ -2294,7 +2548,8 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     half* __restrict__ k_scales_hi = nullptr,
     half* __restrict__ v_scales_hi = nullptr,
     int kv_vram_cap = 0,
-    int kv_prefix_i8 = 0
+    int kv_prefix_i8 = 0,
+    int8_t* __restrict__ k_cache_perm = nullptr
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2310,9 +2565,18 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     half* vs = (kv_mode != 0) ? (kv_hi ? v_scales_hi : v_scales) : nullptr;
 
     if (y < 16) {
-        const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
-        float qv = __bfloat162float(qp[d]);
-        gate_out[((size_t)b * 16 + y) * 256 + d] = qp[256 + d];
+        float qv;
+        __nv_bfloat16 gate_b;
+        if constexpr (Q_HALF) {
+            const half* qp = reinterpret_cast<const half*>(q_raw) + ((size_t)b * 16 + y) * 512;
+            qv = __bfloat162float(__float2bfloat16(__half2float(qp[d])));
+            gate_b = __float2bfloat16(__half2float(qp[256 + d]));
+        } else {
+            const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
+            qv = __bfloat162float(qp[d]);
+            gate_b = qp[256 + d];
+        }
+        gate_out[((size_t)b * 16 + y) * 256 + d] = gate_b;
 
         float sq = warp_reduce_sum(qv * qv);
         __shared__ float sm[8];
@@ -2367,6 +2631,12 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
             reinterpret_cast<int8_t*>(kc)[base_k * 256 + d] = (int8_t)q;
             if ((d & 31) == 0) ks[base_k * 8 + (d >> 5)] = __float2half(sc);
+            if (k_cache_perm != nullptr && !kv_hi) {
+                int blk = (d >> 5) << 5, local = d & 15, half16 = (d >> 4) & 1;
+                int gth = (local & 7) >> 1, sub = ((local >> 3) << 1) | (local & 1);
+                int pd = blk + gth * 8 + half16 * 4 + sub;
+                k_cache_perm[base_k * 256 + pd] = (int8_t)q;
+            }
             if (kv_prefix_i8 && !kv_hi && store_pos + 8 >= kv_vram_cap) {
                 // Near the prefix boundary also keep the int4 host copy current for commits.
                 float sc4 = amax * (1.0f / 7.0f);
@@ -3036,6 +3306,7 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage1_iq(
 
 // Stage-2 Reduce + Output Gate (sigmoid(gate)) + Inline Q8_1 quantization of [B, 4096] -> [B, 128]!
 // Grid: (B, 16), Block: (256)
+template<bool OUT_HALF = false>
 __global__ void __launch_bounds__(256) k_qsa_splitkv_stage2_gate_q8(
     const float* __restrict__ part_O,         // [B, 16, n_splits, 256]
     const float* __restrict__ part_m,         // [B, 16, n_splits]
@@ -3081,7 +3352,12 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage2_gate_q8(
     float gv = sigmoid_f32(__bfloat162float(gate[((size_t)b * 16 + qh) * 256 + d]));
     float val = (l_tot > 0.0f) ? ((acc / l_tot) * gv) : 0.0f;
     __nv_bfloat16 vb = __float2bfloat16(val);
-    out_bf16[((size_t)b * 16 + qh) * 256 + d] = vb;
+    if constexpr (OUT_HALF) {
+        reinterpret_cast<half*>(out_bf16)[((size_t)b * 16 + qh) * 256 + d] =
+            __float2half_rn(__bfloat162float(vb));
+    } else {
+        out_bf16[((size_t)b * 16 + qh) * 256 + d] = vb;
+    }
 
     if (out_q8 != nullptr) {
         float v = __bfloat162float(vb);
@@ -3314,8 +3590,9 @@ __global__ void __launch_bounds__(256, 2) k_gdn_recurrence_iq(
 
 // GDN Per-Head RMSNorm(direct) * SIGMOID(z) -> BF16 + inline Q8_1 [B, 128]!
 // Grid: (B, 32), Block: (128)
+template<bool OUT_HALF = false>
 __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
-    __nv_bfloat16* __restrict__ y_io,       // [B, 4096]
+    __nv_bfloat16* __restrict__ y_io,       // [B, 4096] (BF16 or FP16 when OUT_HALF)
     const __nv_bfloat16* __restrict__ qkvz, // [B, 12288] (8192..12287 = z)
     const float* __restrict__ norm_w,       // [128] F32 direct
     block_q8_1* __restrict__ out_q8         // [B, 128]
@@ -3339,7 +3616,12 @@ __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
     float normed_bf = __bfloat162float(__float2bfloat16(yv * sm[0]));
     float scaled    = __bfloat162float(__float2bfloat16(norm_w[d] * normed_bf));
     __nv_bfloat16 vb = __float2bfloat16(scaled * sigmoid_f32(zv));
-    y_io[(size_t)b * 4096 + hv * 128 + d] = vb;
+    if constexpr (OUT_HALF) {
+        reinterpret_cast<half*>(y_io)[(size_t)b * 4096 + hv * 128 + d] =
+            __float2half_rn(__bfloat162float(vb));
+    } else {
+        y_io[(size_t)b * 4096 + hv * 128 + d] = vb;
+    }
 
     if (out_q8 != nullptr) {
         float v = __bfloat162float(vb);
