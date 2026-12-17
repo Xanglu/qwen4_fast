@@ -3706,7 +3706,8 @@ struct Qwen4IQEngine {
         for (int l = l_begin; l < l_end; ++l) {
             const auto& lw = layers[l];
             const bool pf_pred_layer = pf_pred_env_on && !exact_path && hybrid_offload && B > 64 &&
-                gtype_supports_moe_stile(lw.gu_type) && gtype_supports_moe_stile(lw.dn_type) &&
+                (gtype_supports_moe_stile(lw.gu_type) || gtype_supports_moe_s8tc(lw.gu_type)) &&
+                gtype_supports_moe_stile(lw.dn_type) &&
                 !(pf_pred_css_on && B <= pf_pred_css_chunk);
             // Start layer-l predicted cold-expert prefetch at the very top of the layer so
             // the stream_copy H2D runs behind this layer's GDN/QSA/HC compute instead of
@@ -4372,10 +4373,22 @@ struct Qwen4IQEngine {
                             : ((B * TOP_K + 63 * NUM_EXPERTS) / 64);
                         pf_grid_y = std::max(1, std::min(PF_TILE_CAP, pf_grid_y));
                         auto launch_group = [&](int idx) {
-                            q4iq::launch_moe_gu_pf_stile4(lw.gu_type, 16, pf_grid_y, stream,
-                                d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx],
-                                d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok,
-                                d_q8_2048, d_moe_inter_q8, lw.up_off);
+                            if (use_stile_gu) {
+                                q4iq::launch_moe_gu_pf_stile4(lw.gu_type, 16, pf_grid_y, stream,
+                                    d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx],
+                                    d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok,
+                                    d_q8_2048, d_moe_inter_q8, lw.up_off);
+                            } else {
+                                // Non-stile gate/up quant (e.g. IQ1_S/IQ1_M): the generic s8tc
+                                // tile kernel consumes the same staged pointer table and
+                                // tile list built by the GPU classifier.
+                                #define CALL_MOE_GU_PF_PRED(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(pf_grid_y, 16), 256, 0, stream>>>( \
+                                    d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx], \
+                                    d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok, \
+                                    d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                                DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_PF_PRED);
+                                #undef CALL_MOE_GU_PF_PRED
+                            }
                             q4iq::launch_moe_down_pf_stile4(lw.dn_type, 64, pf_grid_y, stream,
                                 d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx],
                                 d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok, d_sorted_slot,
