@@ -176,3 +176,32 @@ Caveats:
 - Single run each on the same desktop-loaded machine; machine-wide GPU/CPU/RAM readings include desktop activity.
 - Raw receipts: `poly_own_bench.{json,out.txt}`, `poly_bench_server.err.log`, `ours_own_bench.json`,
   `ours_own_bench_runner.out.txt`, `our_bench_server.err.log`.
+
+## Long-output / large-context 1:1 output parity (greedy, identical token IDs)
+
+To go beyond the 128-token checks, both engines were fed the same raw token-ID prompts in one process each,
+with greedy decoding and **`--max-new 1024`** (`temperature` none/sampling off; our engine `--mode hybrid`,
+`--kv int4`, `--pf-chunk 4096`, `--prefix-cache-slots 8`, `--vram-reserve-mb 768`, no profile; PolyStrata
+`--kv q4_0 --vram-pool --prompt-batch 4096 --vram-reserve-mib 512 --threads 8`, embedded MTP). Prompt lengths
+were **28,048 / 57,048 / 102,048 tokens** (26K / 55K / 100K prefix + 2K suffix from the repeatable filler corpus).
+Our engine's hybrid output IDs (`ALL_DFLASH2_IDS`) were compared element-by-element with PolyStrata's `T` token
+stream from its `--serve` line protocol (`tools/bench_polystrata.py`).
+
+Result: **3,072 / 3,072 output tokens identical** - 1024/1024 at each of the three contexts, `first_diff=None`
+on all three (first 16 and last 8 IDs also match; token arrays and JSON are in `parity_long_ours.log` and
+`parity_long_poly.json`, comparison via `tools/compare_long_parity.py`).
+
+Performance during the same long-output runs:
+
+| Prompt tokens | Engine | Fresh tokens read | TTFT / prompt_ms | Prefill tok/s | Decode tok/s | Output match |
+|---:|---|---:|---:|---:|---:|---|
+| 28,048 | **qwen4_fast_iq** | 28,048 | **6.437 s** | **4,357.2** | **264.7** | 1024/1024 |
+| 28,048 | PolyStrata | 28,048 | 11.708 s (`11705.2 ms`) | 2,396.2 | 241.4 | 1024/1024 |
+| 57,048 | **qwen4_fast_iq** | 32,472 (reused 24,576) | **7.696 s** | **4,219.4** | **267.7** | 1024/1024 |
+| 57,048 | PolyStrata | 27,977 (reused 29,071) | 11.959 s (`11849.7 ms`) | 2,361.0 | 246.8 | 1024/1024 |
+| 102,048 | **qwen4_fast_iq** | 48,800 (reused 53,248) | **12.167 s** | **4,010.8** | **268.9** | 1024/1024 |
+| 102,048 | PolyStrata | 43,977 (reused 58,071) | 153.200 s (`153125.3 ms`) | 287.2 | 126.9 | 1024/1024 |
+
+At 102K context the prompt-read path is **12.6x faster in TTFT / 14.0x in fresh prefill tok/s** and decode is
+**2.12x faster** on our engine, while the 1024 output tokens remain identical. Output token length is exactly
+1024 on all three prompts for both engines (no early EOS in this corpus).
