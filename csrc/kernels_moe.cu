@@ -19,6 +19,8 @@ namespace q4iq {
         case GGML_TYPE_IQ2_S:   MACRO_CALL(GGML_TYPE_IQ2_S);   break; \
         case GGML_TYPE_IQ2_XS:  MACRO_CALL(GGML_TYPE_IQ2_XS);  break; \
         case GGML_TYPE_IQ2_XXS: MACRO_CALL(GGML_TYPE_IQ2_XXS); break; \
+        case GGML_TYPE_IQ1_S:   MACRO_CALL(GGML_TYPE_IQ1_S);   break; \
+        case GGML_TYPE_IQ1_M:   MACRO_CALL(GGML_TYPE_IQ1_M);   break; \
         default: break; \
     }
 
@@ -100,6 +102,8 @@ static void ensure_pf_stile_attrs() {
         Q4IQ_SET_PF_ATTR(GGML_TYPE_IQ2_S);
         Q4IQ_SET_PF_ATTR(GGML_TYPE_IQ2_XS);
         Q4IQ_SET_PF_ATTR(GGML_TYPE_IQ2_XXS);
+        Q4IQ_SET_PF_ATTR(GGML_TYPE_IQ1_S);
+        Q4IQ_SET_PF_ATTR(GGML_TYPE_IQ1_M);
 #undef Q4IQ_SET_PF_ATTR
         return true;
     }();

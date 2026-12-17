@@ -155,6 +155,20 @@ struct alignas(16) s8tc_stile_iq2_xs {
 };
 static_assert(sizeof(s8tc_stile_iq2_xs) == 16 * sizeof(block_iq2_xs), "s8tc_stile_iq2_xs size");
 
+struct alignas(16) s8tc_stile_iq1_s {
+    half     d[16];
+    uint16_t qh[8][16];
+    uint32_t qs[8][16];
+};
+static_assert(sizeof(s8tc_stile_iq1_s) == 16 * sizeof(block_iq1_s), "s8tc_stile_iq1_s size");
+
+struct alignas(16) s8tc_stile_iq1_m {
+    uint16_t sc[4][16];
+    uint16_t qh[8][16];
+    uint32_t qs[8][16];
+};
+static_assert(sizeof(s8tc_stile_iq1_m) == 16 * sizeof(block_iq1_m), "s8tc_stile_iq1_m size");
+
 struct alignas(16) s8tc_stile_iq2_xxs {
     half     d[16];
     uint32_t aux[8][16];

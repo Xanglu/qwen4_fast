@@ -954,6 +954,9 @@ struct Qwen4IQEngine {
     int sec_ev_n = 0;
     std::vector<cudaEvent_t> sec_evs;
     bool prof_prefill = false;
+    bool prof_prelude = false;
+    bool pf_layer_prof = false;
+    int  pf_cur_layer = -1;
     std::vector<cudaEvent_t> pf_evs;
     std::vector<std::string> pf_labels;
     inline void pf_mark(const char* label) {
@@ -962,7 +965,13 @@ struct Qwen4IQEngine {
         cudaEventCreate(&e);
         cudaEventRecord(e, stream);
         pf_evs.push_back(e);
-        pf_labels.emplace_back(label);
+        if (pf_layer_prof && pf_cur_layer >= 0) {
+            char buf[96];
+            snprintf(buf, sizeof(buf), "%s_L%02d", label, pf_cur_layer);
+            pf_labels.emplace_back(buf);
+        } else {
+            pf_labels.emplace_back(label);
+        }
     }
     inline void sec_mark(cudaStream_t st) {
         if (!sec_prof) return;
@@ -1585,8 +1594,12 @@ struct Qwen4IQEngine {
         apply_scratch(pf_scratch.p);
     }
     void release_prefill_scratch() {
+        static const bool keep_pf_scratch = []() {
+            const char* e = std::getenv("QWEN4_KEEP_PF_SCRATCH");
+            return !(e && e[0] == '0');
+        }();
         apply_scratch(dec_scratch.p);
-        free_scratch_set(pf_scratch);
+        if (!(keep_pf_scratch && kv_pool_sets <= 0)) free_scratch_set(pf_scratch);
         ensure_kv_pool();
         size_t fr = 0, tt = 0;
         if (cudaMemGetInfo(&fr, &tt) == cudaSuccess) {
@@ -3168,6 +3181,8 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaMemset(d_sec_stamps, 0, 512 * sizeof(unsigned long long)));
         sec_stamp_mode = (std::getenv("QWEN4_STAMP_GRAPH") != nullptr);
         prof_prefill = (std::getenv("QWEN4_PROF_PREFILL") != nullptr);
+        prof_prelude = (std::getenv("QWEN4_PROF_PRELUDE") != nullptr);
+        pf_layer_prof = (std::getenv("QWEN4_PF_LAYER_PROF") != nullptr);
             CUDA_CHECK(cudaMalloc(&d_suf_hint, sizeof(SuffixHintIQ)));
             CUDA_CHECK(cudaMalloc(&d_commit_path, 8 * sizeof(int8_t)));
             k_set_linear_tree_spec_iq<<<1, 32, 0, stream>>>(d_tree_spec);
@@ -3244,6 +3259,7 @@ struct Qwen4IQEngine {
             }
         }
         if (cold_cands.empty()) return;
+        if (max_swaps <= 0) return;
         int top_c = std::min((int)cold_cands.size(), max_swaps * 2);
         std::partial_sort(cold_cands.begin(), cold_cands.begin() + top_c, cold_cands.end(),
             [](const auto& a, const auto& b){ return a.first > b.first; });
@@ -3704,6 +3720,7 @@ struct Qwen4IQEngine {
             return e ? std::atoi(e) : 3072;
         }();
         for (int l = l_begin; l < l_end; ++l) {
+            pf_cur_layer = l;
             const auto& lw = layers[l];
             const bool pf_pred_layer = pf_pred_env_on && !exact_path && hybrid_offload && B > 64 &&
                 (gtype_supports_moe_stile(lw.gu_type) || gtype_supports_moe_s8tc(lw.gu_type)) &&
@@ -4809,6 +4826,7 @@ struct Qwen4IQEngine {
             pf_mark("ffn");
             sec_mark(stream);
         }
+        pf_cur_layer = -1;
 
         // Final Output HC Collapse (all B tokens on verify, or last 1 token on prefill/T=1!)
         if (run_lm_head && !skip_lm && l_end == NUM_LAYERS) {
@@ -5291,6 +5309,7 @@ struct Qwen4IQEngine {
         // PR #8/#6 (opt-in): resume from the deepest checkpoint still resident in KV.
         // A hit also needs to restore the DFlash anchor and reset the tree state.
         int start_pos = 0;
+        if (prof_prelude) pf_mark("pf_pre0");
         int slot_idx = prefix_cache.find_best_slot(ids);
         if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
@@ -5320,6 +5339,7 @@ struct Qwen4IQEngine {
         } else {
             reset_state();
         }
+        if (prof_prelude) pf_mark("pf_restore");
         if (ple_debug) {
             ple_pf = {};
             ple_dec = {};

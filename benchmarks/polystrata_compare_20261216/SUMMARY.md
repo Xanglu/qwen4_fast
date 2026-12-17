@@ -205,3 +205,57 @@ Performance during the same long-output runs:
 At 102K context the prompt-read path is **12.6x faster in TTFT / 14.0x in fresh prefill tok/s** and decode is
 **2.12x faster** on our engine, while the 1024 output tokens remain identical. Output token length is exactly
 1024 on all three prompts for both engines (no early EOS in this corpus).
+
+## Further RTX 3070 optimization: IQ1_S/IQ1_M stiles + resident prefill scratch (2026-12-16 evening)
+
+After the first IQ2_S-abliterated comparison (`ours_26k_55k_hybrid*.log`, suffix fresh ~3.99K/3.87K tok/s,
+profile total 826/944 ms), three further optimizations were applied to `csrc/engine_iq.cu` and the MoE
+stile path:
+
+1. **Extend the GPU-classifier `pf_pred` prefill path to non-stile GU layers** (IQ1_S/IQ1_M), so those
+   six layers no longer use the host-synchronized non-pred path. `prep_sync` dropped from 112.4 ms to 0,
+   suffix fresh rose to 4.87K/4.83K tok/s (`pred_ext_26k.log`, `pred_ext_26k55k.log`, exp011).
+2. **Keep the large prefill scratch slab resident across requests** (default on when `kv_pool_sets <= 0`;
+   env `QWEN4_KEEP_PF_SCRATCH=0` restores the old free/realloc behavior), plus skip `maybe_adapt_vram_cache`
+   victim selection when `max_swaps == 0`. Without this, each request freed and re-allocated ~0.6 GiB of
+   prefill scratch (20+ ms of WDDM allocation/page-fault overhead on top of 1.5 ms alloc + 2.9 ms free).
+3. **Native `s8tc_stile` support for IQ1_S and IQ1_M MoE experts** (zero-byte-overhead 16x256 super-tiles:
+   `s8tc_stile_iq1_s` = 800 B = 16 x `block_iq1_s`, `s8tc_stile_iq1_m` = 896 B = 16 x `block_iq1_m`), with
+   host repackers, INT8 Tensor Core MMA branches in `stile_kbx_mma_1x8/2x8/4x8_smem`, dispatch/attrs, and a
+   scalar CPU stile fallback. Per-layer profiling showed those six IQ1 layers were taking 6.9-8.3 ms per
+   layer in `moe_g0` vs 3.8-4.8 ms for the stile layers; after the stile support all 40 layers run the fast
+   INT8-TC stile kernels. (`moe_g0` 169.8 ms in the suffix profile, down from 189.7 ms; fill profile total
+   4900.4 ms, down from 5077.3 ms.)
+
+Final measured result on the same 2-turn cached-prefix shape (26000/55000 prefix -> 28048/57048 prompts,
+fresh suffix 3472/3800 tokens, default engine flags `--mode hybrid --kv int4 --pf-chunk 4096
+--vram-reserve-mb 768`, no profile in benchmark runs):
+
+| Metric | Before (exp008/011) | After (exp013) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 6.314 s / 4,118 tok/s | **4.880 s / 5,327.6 tok/s** |
+| Fill 55K TTFT / prefill | 7.619 s / 4,022 tok/s (profile) | **5.850 s / 5,200.8 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.884 s / 3,927 tok/s | **0.681 s / 5,100.4 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 1.002 s / 3,791 tok/s | **0.747 s / 5,089.8 tok/s** |
+| Suffix decode (max-new 8 / max-new 128 @26K) | 221.8 / 215.2 tok/s (d128) | **154.8 / 238.5 tok/s (n8); 255.0 tok/s (n128, suffix 5143.3 tok/s)** |
+| Suffix profile total (26K, `--profile-prefill`) | 826.1 ms -> 684.1 ms | **655.6 ms** |
+| `moe_g0` / `prep_sync` (suffix profile) | 176.7 / 112.4 ms -> 191.6 / 0 ms | **169.8 / 0 ms** |
+
+Validation after the change:
+- **Gate A edge parity:** `tools/parity_edge_fast.py` lengths `65,67,100,128,156,333,16501` x 16 tokens:
+  `nospec == dflash2 == hybrid` **0-diff PASS** on all 7 (`parity_after_iq1stile.log`).
+- **Long-output/large-context 1:1 parity re-run:** same raw prompts (28,048 / 57,048 / 102,048 tokens),
+  greedy `--max-new 1024`, our hybrid int4 KV vs saved PolyStrata `parity_long_poly.json`:
+  **3,072/3,072 output tokens identical** (`first_diff=None` at all three; `parity_long_after_iq1stile.log`,
+  `tools/compare_long_parity.py` -> `ALL_1TO1: True`; also identical to our previous `parity_long_ours.log`).
+- Benchmark suffix/fill output IDs unchanged (`427 303 7189 25 198 285 2702 1373` and
+  `271 727 1817 36040 74830 11 3136 20759`), and max-new-128 first-16 suffix IDs unchanged.
+- Receipts in repo: `final_profile_26k.log`, `final_pair_26k55k.log`, `final_n128_26k.log`,
+  `parity_after_iq1stile.log`, `parity_long_after_iq1stile.log`; profile breakdown in
+  `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp011-exp013).
+
+Note: the PolyStrata comparison tables above were measured on the same abliterated model/token IDs before
+this optimization; PolyStrata itself was not changed, and the 3,072-token 1:1 parity output re-check above
+confirms our outputs still match PolyStrata's saved greedy token streams. Our engine is now 5.10K/5.09K
+tok/s on the fresh suffix (>5000 tok/s target) and 5.33K/5.20K tok/s on fill, while keeping 255 tok/s
+long-output decode and exact token parity.

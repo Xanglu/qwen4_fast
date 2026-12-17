@@ -102,11 +102,26 @@ struct alignas(16) s8tc_stile_iq2_xxs {
 };
 static_assert(sizeof(s8tc_stile_iq2_xxs) == 16 * sizeof(block_iq2_xxs), "s8tc_stile_iq2_xxs size");
 
+struct alignas(16) s8tc_stile_iq1_s {
+    half     d[16];      //   32 B: row 0..15 super-scales
+    uint16_t qh[8][16];  //  256 B: [sub8][row] grid hi bits + scale + delta
+    uint32_t qs[8][16];  //  512 B: [sub8][row] 4 grid index bytes
+};
+static_assert(sizeof(s8tc_stile_iq1_s) == 16 * sizeof(block_iq1_s), "s8tc_stile_iq1_s size");
+
+struct alignas(16) s8tc_stile_iq1_m {
+    uint16_t sc[4][16];  //  128 B: [k][row] raw 4x uint16 scales block
+    uint16_t qh[8][16];  //  256 B: [sub8][row] 4x 4-bit grid/delta nibbles
+    uint32_t qs[8][16];  //  512 B: [sub8][row] 4 grid index bytes
+};
+static_assert(sizeof(s8tc_stile_iq1_m) == 16 * sizeof(block_iq1_m), "s8tc_stile_iq1_m size");
+
 __host__ __device__ inline bool gtype_supports_moe_stile(uint32_t gtype) {
     return gtype == GGML_TYPE_IQ4_XS  || gtype == GGML_TYPE_Q4_K    ||
            gtype == GGML_TYPE_IQ3_XXS || gtype == GGML_TYPE_IQ3_S   ||
            gtype == GGML_TYPE_IQ2_S   || gtype == GGML_TYPE_IQ2_XS  ||
-           gtype == GGML_TYPE_IQ2_XXS;
+           gtype == GGML_TYPE_IQ2_XXS || gtype == GGML_TYPE_IQ1_M   ||
+           gtype == GGML_TYPE_IQ1_S;
 }
 
 __device__ __forceinline__ void get_scale_min_k4_u32(
@@ -341,6 +356,52 @@ inline void repack_iq2xxs_matrix_to_stile_host(uint8_t* mat, int N, int K) {
     }
 }
 
+inline void repack_iq1s_matrix_to_stile_host(uint8_t* mat, int N, int K) {
+    const int n_kbx = K >> 8;
+    const size_t row_bytes = (size_t)n_kbx * sizeof(block_iq1_s);
+    s8tc_stile_iq1_s tile_buf[8];
+    for (int rt = 0; rt < (N >> 4); ++rt) {
+        uint8_t* base = mat + (size_t)(rt * 16) * row_bytes;
+        for (int kbx = 0; kbx < n_kbx; ++kbx) {
+            s8tc_stile_iq1_s& st = tile_buf[kbx];
+            for (int r = 0; r < 16; ++r) {
+                const block_iq1_s* b = reinterpret_cast<const block_iq1_s*>(base + (size_t)r * row_bytes) + kbx;
+                st.d[r] = b->d;
+                for (int sub8 = 0; sub8 < 8; ++sub8) {
+                    st.qh[sub8][r] = b->qh[sub8];
+                    memcpy(&st.qs[sub8][r], b->qs + sub8 * 4, 4);
+                }
+            }
+        }
+        memcpy(base, tile_buf, (size_t)n_kbx * sizeof(s8tc_stile_iq1_s));
+    }
+}
+
+inline void repack_iq1m_matrix_to_stile_host(uint8_t* mat, int N, int K) {
+    const int n_kbx = K >> 8;
+    const size_t row_bytes = (size_t)n_kbx * sizeof(block_iq1_m);
+    s8tc_stile_iq1_m tile_buf[8];
+    for (int rt = 0; rt < (N >> 4); ++rt) {
+        uint8_t* base = mat + (size_t)(rt * 16) * row_bytes;
+        for (int kbx = 0; kbx < n_kbx; ++kbx) {
+            s8tc_stile_iq1_m& st = tile_buf[kbx];
+            for (int r = 0; r < 16; ++r) {
+                const block_iq1_m* b = reinterpret_cast<const block_iq1_m*>(base + (size_t)r * row_bytes) + kbx;
+                uint16_t sc4[4];
+                memcpy(sc4, b->scales, 8);
+                for (int k = 0; k < 4; ++k) st.sc[k][r] = sc4[k];
+                for (int sub8 = 0; sub8 < 8; ++sub8) {
+                    uint16_t qh2;
+                    memcpy(&qh2, b->qh + 2 * sub8, 2);
+                    st.qh[sub8][r] = qh2;
+                    memcpy(&st.qs[sub8][r], b->qs + sub8 * 4, 4);
+                }
+            }
+        }
+        memcpy(base, tile_buf, (size_t)n_kbx * sizeof(s8tc_stile_iq1_m));
+    }
+}
+
 inline void repack_moe_matrix_to_stile_host(uint32_t gtype, uint8_t* mat, int N, int K) {
     if      (gtype == GGML_TYPE_IQ4_XS)  repack_iq4xs_matrix_to_stile_host(mat, N, K);
     else if (gtype == GGML_TYPE_Q4_K)    repack_q4k_matrix_to_stile_host(mat, N, K);
@@ -349,6 +410,8 @@ inline void repack_moe_matrix_to_stile_host(uint32_t gtype, uint8_t* mat, int N,
     else if (gtype == GGML_TYPE_IQ2_S)   repack_iq2s_matrix_to_stile_host(mat, N, K);
     else if (gtype == GGML_TYPE_IQ2_XS)  repack_iq2xs_matrix_to_stile_host(mat, N, K);
     else if (gtype == GGML_TYPE_IQ2_XXS) repack_iq2xxs_matrix_to_stile_host(mat, N, K);
+    else if (gtype == GGML_TYPE_IQ1_M)   repack_iq1m_matrix_to_stile_host(mat, N, K);
+    else if (gtype == GGML_TYPE_IQ1_S)   repack_iq1s_matrix_to_stile_host(mat, N, K);
 }
 
 struct alignas(16) s8tc_tile_q4_K {

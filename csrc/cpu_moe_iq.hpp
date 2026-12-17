@@ -827,6 +827,96 @@ struct HybridCpuMoEPool {
                     }
                 }
             }
+        } else if (gtype == GGML_TYPE_IQ1_S) {
+            const s8tc_stile_iq1_s* tiles = reinterpret_cast<const s8tc_stile_iq1_s*>(base) + st0;
+            auto dec_word = [](uint32_t grid, int wh, uint32_t d8) -> uint32_t {
+                uint32_t nib = wh ? ((grid >> 4) & 0x0F0F0F0Fu) : (grid & 0x0F0F0F0Fu);
+                uint32_t x = nib << 3, res = 0;
+                for (int k = 0; k < 4; ++k) {
+                    uint8_t xb = (uint8_t)(x >> (8 * k)), db = (uint8_t)(d8 >> (8 * k));
+                    res |= (uint32_t)((uint8_t)(xb - db)) << (8 * k);
+                }
+                return res;
+            };
+            for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
+                const s8tc_stile_iq1_s& st = tiles[kbx];
+                float d_r[16];
+                for (int r = 0; r < 16; ++r) d_r[r] = h_fp16_to_f32(st.d[r]) * 0.125f;
+                for (int sub8 = 0; sub8 < 8; ++sub8) {
+                    int blk_k = kbx * 8 + sub8;
+                    for (int r = 0; r < 16; ++r) {
+                        uint32_t qh = st.qh[sub8][r];
+                        uint32_t qs = st.qs[sub8][r];
+                        uint32_t d8 = (qh & 0x8000u) ? 0x09090909u : 0x07070707u;
+                        int8_t w_s8[32];
+                        for (int l = 0; l < 4; ++l) {
+                            uint32_t grid = h_iq1s_grid_gpu[((qs >> (8 * l)) & 0xFFu) | (((qh >> (3 * l)) & 7u) << 8)];
+                            uint32_t w0 = dec_word(grid, 0, d8), w1 = dec_word(grid, 1, d8);
+                            for (int k = 0; k < 4; ++k) {
+                                w_s8[8 * l + k]     = (int8_t)((w0 >> (8 * k)) & 0xFFu);
+                                w_s8[8 * l + 4 + k] = (int8_t)((w1 >> (8 * k)) & 0xFFu);
+                            }
+                        }
+                        float dw = d_r[r] * (float)(2 * (int)((qh >> 12) & 7u) + 1);
+                        for (int t = 0; t < m; ++t) {
+                            const int8_t* xq = x_ptrs[t][blk_k].qs;
+                            int32_t dot = 0;
+                            for (int k = 0; k < 32; ++k) dot += (int32_t)w_s8[k] * (int32_t)xq[k];
+                            acc[t][r] = fmaf((float)dot, dw * xd_ptrs[t][blk_k], acc[t][r]);
+                        }
+                    }
+                }
+            }
+        } else if (gtype == GGML_TYPE_IQ1_M) {
+            const s8tc_stile_iq1_m* tiles = reinterpret_cast<const s8tc_stile_iq1_m*>(base) + st0;
+            auto dec_word = [](uint32_t grid, int wh, uint32_t d8) -> uint32_t {
+                uint32_t nib = wh ? ((grid >> 4) & 0x0F0F0F0Fu) : (grid & 0x0F0F0F0Fu);
+                uint32_t x = nib << 3, res = 0;
+                for (int k = 0; k < 4; ++k) {
+                    uint8_t xb = (uint8_t)(x >> (8 * k)), db = (uint8_t)(d8 >> (8 * k));
+                    res |= (uint32_t)((uint8_t)(xb - db)) << (8 * k);
+                }
+                return res;
+            };
+            for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
+                const s8tc_stile_iq1_m& st = tiles[kbx];
+                float db_r[16];
+                for (int r = 0; r < 16; ++r) {
+                    uint16_t s0 = st.sc[0][r], s1 = st.sc[1][r], s2 = st.sc[2][r], s3 = st.sc[3][r];
+                    uint16_t du = (uint16_t)((s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u));
+                    iq1m_scale_t scale; scale.u16 = du;
+                    db_r[r] = h_fp16_to_f32(scale.f16) * 0.125f;
+                }
+                for (int sub8 = 0; sub8 < 8; ++sub8) {
+                    int blk_k = kbx * 8 + sub8;
+                    for (int r = 0; r < 16; ++r) {
+                        uint32_t tmp = (uint32_t)st.sc[sub8 >> 1][r] >> (6 * (sub8 & 1));
+                        float dw0 = db_r[r] * (float)(2 * (int)(tmp & 7u) + 1);
+                        float dw1 = db_r[r] * (float)(2 * (int)((tmp >> 3) & 7u) + 1);
+                        uint32_t qh = st.qh[sub8][r];
+                        uint32_t qs = st.qs[sub8][r];
+                        int8_t w_s8[32];
+                        for (int l = 0; l < 4; ++l) {
+                            uint32_t nib = (qh >> (4 * l)) & 0xFu;
+                            uint32_t grid = h_iq1s_grid_gpu[((qs >> (8 * l)) & 0xFFu) | ((nib & 7u) << 8)];
+                            uint32_t d8 = (nib & 8u) ? 0x09090909u : 0x07070707u;
+                            uint32_t w0 = dec_word(grid, 0, d8), w1 = dec_word(grid, 1, d8);
+                            for (int k = 0; k < 4; ++k) {
+                                w_s8[8 * l + k]     = (int8_t)((w0 >> (8 * k)) & 0xFFu);
+                                w_s8[8 * l + 4 + k] = (int8_t)((w1 >> (8 * k)) & 0xFFu);
+                            }
+                        }
+                        for (int t = 0; t < m; ++t) {
+                            const int8_t* xq = x_ptrs[t][blk_k].qs;
+                            int32_t s0 = 0, s1 = 0;
+                            for (int k = 0; k < 16; ++k) s0 += (int32_t)w_s8[k] * (int32_t)xq[k];
+                            for (int k = 16; k < 32; ++k) s1 += (int32_t)w_s8[k] * (int32_t)xq[k];
+                            float inner = fmaf((float)s1, dw1, (float)s0 * dw0);
+                            acc[t][r] = fmaf(inner, xd_ptrs[t][blk_k], acc[t][r]);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1571,6 +1661,10 @@ struct HybridCpuMoEPool {
         float acc[8][16]
     ) const {
 #if defined(__x86_64__) || defined(_M_X64)
+        if (gtype == GGML_TYPE_IQ1_S || gtype == GGML_TYPE_IQ1_M) {
+            stile_rows16_scalar(gtype, base, st0, kbx_beg, kbx_end, m, x_ptrs, xd_ptrs, xs_ptrs, acc);
+            return;
+        }
         if (use_avx512 && (gtype == GGML_TYPE_IQ3_S || gtype == GGML_TYPE_IQ2_S || gtype == GGML_TYPE_IQ3_XXS || gtype == GGML_TYPE_IQ2_XXS || gtype == GGML_TYPE_IQ2_XS)) {
             stile_rows16_avx512(gtype, base, st0, kbx_beg, kbx_end, m, x_ptrs, xd_ptrs, xs_ptrs, acc);
             return;

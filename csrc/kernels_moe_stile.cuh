@@ -27,6 +27,70 @@ __device__ __forceinline__ uint32_t iq_sign4_apply_fused(uint32_t v, uint32_t sg
     return (v ^ (x * 0xFFu)) + x;
 }
 
+// IQ1_S / IQ1_M stile helpers: expand one iq1s_grid entry into 4 signed int8 bytes
+// matching unpack32_s8_iq bit-for-bit (8 * nibble - delta).
+__device__ __forceinline__ uint32_t stile_iq1_word_from_grid(uint32_t grid, int wh, uint32_t d8) {
+    uint32_t nib = wh ? ((grid >> 4) & 0x0F0F0F0Fu) : (grid & 0x0F0F0F0Fu);
+    return (uint32_t)__vsub4((int)(nib << 3), (int)d8);
+}
+
+__device__ __forceinline__ void stile_iq1s_regs(
+    const s8tc_stile_iq1_s* st, int sub8, int gid, int gth,
+    float d0, float d1, const uint32_t* __restrict__ grid_tbl,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3,
+    float& dw0, float& dw1
+) {
+    uint32_t qh0 = st->qh[sub8][gid], qh1 = st->qh[sub8][gid + 8];
+    uint32_t qs0 = st->qs[sub8][gid], qs1 = st->qs[sub8][gid + 8];
+    int l0 = gth >> 1, wh = gth & 1, l1 = l0 + 2;
+    uint32_t d80 = (qh0 & 0x8000u) ? 0x09090909u : 0x07070707u;
+    uint32_t d81 = (qh1 & 0x8000u) ? 0x09090909u : 0x07070707u;
+    uint32_t g00 = grid_tbl[((qs0 >> (8 * l0)) & 0xFFu) | (((qh0 >> (3 * l0)) & 7u) << 8)];
+    uint32_t g02 = grid_tbl[((qs0 >> (8 * l1)) & 0xFFu) | (((qh0 >> (3 * l1)) & 7u) << 8)];
+    uint32_t g10 = grid_tbl[((qs1 >> (8 * l0)) & 0xFFu) | (((qh1 >> (3 * l0)) & 7u) << 8)];
+    uint32_t g12 = grid_tbl[((qs1 >> (8 * l1)) & 0xFFu) | (((qh1 >> (3 * l1)) & 7u) << 8)];
+    a0 = stile_iq1_word_from_grid(g00, wh, d80);
+    a1 = stile_iq1_word_from_grid(g10, wh, d81);
+    a2 = stile_iq1_word_from_grid(g02, wh, d80);
+    a3 = stile_iq1_word_from_grid(g12, wh, d81);
+    dw0 = d0 * (float)(2 * (int)((qh0 >> 12) & 7u) + 1);
+    dw1 = d1 * (float)(2 * (int)((qh1 >> 12) & 7u) + 1);
+}
+
+__device__ __forceinline__ float stile_iq1m_db(const s8tc_stile_iq1_m* st, int r) {
+    uint32_t s0 = st->sc[0][r], s1 = st->sc[1][r], s2 = st->sc[2][r], s3 = st->sc[3][r];
+    uint32_t du = (s0 >> 12) | ((s1 >> 8) & 0x00F0u) | ((s2 >> 4) & 0x0F00u) | (s3 & 0xF000u);
+    iq1m_scale_t scale;
+    scale.u16 = (uint16_t)du;
+    return __half2float(scale.f16) * 0.125f;
+}
+
+__device__ __forceinline__ void stile_iq1m_regs(
+    const s8tc_stile_iq1_m* st, int sub8, int gid, int gth,
+    float db0, float db1, const uint32_t* __restrict__ grid_tbl,
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3,
+    float& s00, float& s01, float& s10, float& s11
+) {
+    uint32_t qh0 = st->qh[sub8][gid], qh1 = st->qh[sub8][gid + 8];
+    uint32_t qs0 = st->qs[sub8][gid], qs1 = st->qs[sub8][gid + 8];
+    int l0 = gth >> 1, wh = gth & 1, l1 = l0 + 2;
+    auto dec = [&](uint32_t qh, uint32_t qs, int l) -> uint32_t {
+        uint32_t nib = (qh >> (4 * l)) & 0xFu;
+        uint32_t grid = grid_tbl[((qs >> (8 * l)) & 0xFFu) | ((nib & 7u) << 8)];
+        uint32_t d8 = (nib & 8u) ? 0x09090909u : 0x07070707u;
+        return stile_iq1_word_from_grid(grid, wh, d8);
+    };
+    a0 = dec(qh0, qs0, l0); a1 = dec(qh1, qs1, l0);
+    a2 = dec(qh0, qs0, l1); a3 = dec(qh1, qs1, l1);
+    uint32_t sh = 6u * (uint32_t)(sub8 & 1);
+    uint32_t t0 = (uint32_t)st->sc[sub8 >> 1][gid] >> sh;
+    uint32_t t1 = (uint32_t)st->sc[sub8 >> 1][gid + 8] >> sh;
+    s00 = db0 * (float)(2 * (int)(t0 & 7u) + 1);
+    s01 = db0 * (float)(2 * (int)((t0 >> 3) & 7u) + 1);
+    s10 = db1 * (float)(2 * (int)(t1 & 7u) + 1);
+    s11 = db1 * (float)(2 * (int)((t1 >> 3) & 7u) + 1);
+}
+
 template<int GTYPE>
 __device__ __forceinline__ void stile_kbx_mma_1x8(
     const uint8_t* __restrict__ base, int st_idx, int kbx, int m, int lane, int gid, int gth, int t0, int t1,
@@ -293,6 +357,55 @@ __device__ __forceinline__ void stile_kbx_mma_1x8(
             acc[1] = fmaf((float)id1, dw0 * dx1, acc[1]);
             acc[2] = fmaf((float)id2, dw1 * dx0, acc[2]);
             acc[3] = fmaf((float)id3, dw1 * dx1, acc[3]);
+        }
+    } else if constexpr (GTYPE == GGML_TYPE_IQ1_S) {
+        const s8tc_stile_iq1_s* st = reinterpret_cast<const s8tc_stile_iq1_s*>(base) + st_idx;
+        float d0 = __half2float(st->d[gid]) * 0.125f;
+        float d1 = __half2float(st->d[gid + 8]) * 0.125f;
+        #pragma unroll
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            int blk_k = kbx * 8 + sub8;
+            uint32_t a0, a1, a2, a3;
+            float dw0, dw1;
+            stile_iq1s_regs(st, sub8, gid, gth, d0, d1, tbl32, a0, a1, a2, a3, dw0, dw1);
+            uint32_t xb0 = 0u, xb1 = 0u;
+            if (gid < m) {
+                const int* xq = reinterpret_cast<const int*>(xg[blk_k].qs);
+                xb0 = (uint32_t)xq[gth]; xb1 = (uint32_t)xq[gth + 4];
+            }
+            int id0 = 0, id1 = 0, id2 = 0, id3 = 0;
+            mma_m16n8k32_s8(id0, id1, id2, id3, a0, a1, a2, a3, xb0, xb1);
+            float dx0 = (t0 < m) ? __low2float(x0[blk_k].ds) : 0.0f;
+            float dx1 = (t1 < m) ? __low2float(x1[blk_k].ds) : 0.0f;
+            acc[0] = fmaf((float)id0, dw0 * dx0, acc[0]);
+            acc[1] = fmaf((float)id1, dw0 * dx1, acc[1]);
+            acc[2] = fmaf((float)id2, dw1 * dx0, acc[2]);
+            acc[3] = fmaf((float)id3, dw1 * dx1, acc[3]);
+        }
+    } else if constexpr (GTYPE == GGML_TYPE_IQ1_M) {
+        const s8tc_stile_iq1_m* st = reinterpret_cast<const s8tc_stile_iq1_m*>(base) + st_idx;
+        float db0 = stile_iq1m_db(st, gid), db1 = stile_iq1m_db(st, gid + 8);
+        #pragma unroll
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            int blk_k = kbx * 8 + sub8;
+            uint32_t a0, a1, a2, a3;
+            float s00, s01, s10, s11;
+            stile_iq1m_regs(st, sub8, gid, gth, db0, db1, tbl32, a0, a1, a2, a3, s00, s01, s10, s11);
+            uint32_t xb0 = 0u, xb1 = 0u;
+            if (gid < m) {
+                const int* xq = reinterpret_cast<const int*>(xg[blk_k].qs);
+                xb0 = (uint32_t)xq[gth]; xb1 = (uint32_t)xq[gth + 4];
+            }
+            int id0 = 0, id1 = 0, id2 = 0, id3 = 0;
+            int ih0 = 0, ih1 = 0, ih2 = 0, ih3 = 0;
+            mma_m16n8k16_s8(id0, id1, id2, id3, a0, a1, xb0);
+            mma_m16n8k16_s8(ih0, ih1, ih2, ih3, a2, a3, xb1);
+            float dx0 = (t0 < m) ? __low2float(x0[blk_k].ds) : 0.0f;
+            float dx1 = (t1 < m) ? __low2float(x1[blk_k].ds) : 0.0f;
+            acc[0] = fmaf(fmaf((float)ih0, s01, (float)id0 * s00), dx0, acc[0]);
+            acc[1] = fmaf(fmaf((float)ih1, s01, (float)id1 * s00), dx1, acc[1]);
+            acc[2] = fmaf(fmaf((float)ih2, s11, (float)id2 * s10), dx0, acc[2]);
+            acc[3] = fmaf(fmaf((float)ih3, s11, (float)id3 * s10), dx1, acc[3]);
         }
     }
 }
@@ -610,6 +723,71 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
                 c12 = fmaf((float)id2, dw1 * dx0, c12); c13 = fmaf((float)id3, dw1 * dx1, c13);
             }
         }
+    } else if constexpr (GTYPE == GGML_TYPE_IQ1_S) {
+        const s8tc_stile_iq1_s* st = reinterpret_cast<const s8tc_stile_iq1_s*>(base) + st_idx;
+        const uint32_t* gtbl = reinterpret_cast<const uint32_t*>(iq1s_grid_gpu);
+        float d0 = __half2float(st->d[gid]) * 0.125f;
+        float d1 = __half2float(st->d[gid + 8]) * 0.125f;
+        #pragma unroll 2
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dw1;
+            stile_iq1s_regs(st, sub8, gid, gth, d0, d1, gtbl, a0, a1, a2, a3, dw0, dw1);
+            int soff = sub8 * 8;
+            if (do0) {
+                int tg = tb0 + gid, t0 = tb0 + 2*gth, t1 = t0 + 1;
+                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                float dx0 = __low2float(sXds[t0][sub8]), dx1 = __low2float(sXds[t1][sub8]);
+                int id0=0,id1=0,id2=0,id3=0;
+                mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
+                c00 = fmaf((float)id0, dw0 * dx0, c00); c01 = fmaf((float)id1, dw0 * dx1, c01);
+                c02 = fmaf((float)id2, dw1 * dx0, c02); c03 = fmaf((float)id3, dw1 * dx1, c03);
+            }
+            if (do1) {
+                int tg = tb0 + 8 + gid, t0 = tb0 + 8 + 2*gth, t1 = t0 + 1;
+                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                float dx0 = __low2float(sXds[t0][sub8]), dx1 = __low2float(sXds[t1][sub8]);
+                int id0=0,id1=0,id2=0,id3=0;
+                mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
+                c10 = fmaf((float)id0, dw0 * dx0, c10); c11 = fmaf((float)id1, dw0 * dx1, c11);
+                c12 = fmaf((float)id2, dw1 * dx0, c12); c13 = fmaf((float)id3, dw1 * dx1, c13);
+            }
+        }
+    } else if constexpr (GTYPE == GGML_TYPE_IQ1_M) {
+        const s8tc_stile_iq1_m* st = reinterpret_cast<const s8tc_stile_iq1_m*>(base) + st_idx;
+        const uint32_t* gtbl = reinterpret_cast<const uint32_t*>(iq1s_grid_gpu);
+        float db0 = stile_iq1m_db(st, gid), db1 = stile_iq1m_db(st, gid + 8);
+        #pragma unroll 2
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            uint32_t a0, a1, a2, a3;
+            float s00, s01, s10, s11;
+            stile_iq1m_regs(st, sub8, gid, gth, db0, db1, gtbl, a0, a1, a2, a3, s00, s01, s10, s11);
+            int soff = sub8 * 8;
+            if (do0) {
+                int tg = tb0 + gid, t0 = tb0 + 2*gth, t1 = t0 + 1;
+                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                float dx0 = __low2float(sXds[t0][sub8]), dx1 = __low2float(sXds[t1][sub8]);
+                int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
+                mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
+                mma_m16n8k16_s8(ih0,ih1,ih2,ih3, a2,a3, b1);
+                c00 = fmaf(fmaf((float)ih0, s01, (float)id0 * s00), dx0, c00);
+                c01 = fmaf(fmaf((float)ih1, s01, (float)id1 * s00), dx1, c01);
+                c02 = fmaf(fmaf((float)ih2, s11, (float)id2 * s10), dx0, c02);
+                c03 = fmaf(fmaf((float)ih3, s11, (float)id3 * s10), dx1, c03);
+            }
+            if (do1) {
+                int tg = tb0 + 8 + gid, t0 = tb0 + 8 + 2*gth, t1 = t0 + 1;
+                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                float dx0 = __low2float(sXds[t0][sub8]), dx1 = __low2float(sXds[t1][sub8]);
+                int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
+                mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
+                mma_m16n8k16_s8(ih0,ih1,ih2,ih3, a2,a3, b1);
+                c10 = fmaf(fmaf((float)ih0, s01, (float)id0 * s00), dx0, c10);
+                c11 = fmaf(fmaf((float)ih1, s01, (float)id1 * s00), dx1, c11);
+                c12 = fmaf(fmaf((float)ih2, s11, (float)id2 * s10), dx0, c12);
+                c13 = fmaf(fmaf((float)ih3, s11, (float)id3 * s10), dx1, c13);
+            }
+        }
     }
 }
 
@@ -893,6 +1071,56 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
             
             }
         }
+    } else if constexpr (GTYPE == GGML_TYPE_IQ1_S) {
+        const s8tc_stile_iq1_s* st = reinterpret_cast<const s8tc_stile_iq1_s*>(base) + st_idx;
+        const uint32_t* gtbl = reinterpret_cast<const uint32_t*>(iq1s_grid_gpu);
+        float d0 = __half2float(st->d[gid]) * 0.125f;
+        float d1 = __half2float(st->d[gid + 8]) * 0.125f;
+        #pragma unroll 4
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            uint32_t a0, a1, a2, a3;
+            float dw0, dw1;
+            stile_iq1s_regs(st, sub8, gid, gth, d0, d1, gtbl, a0, a1, a2, a3, dw0, dw1);
+            int soff = sub8 * 8;
+            #pragma unroll
+            for (int g = 0; g < NG; ++g) {
+                const int tbase = tb0 + 8 * g;
+                if (tbase >= m) break;
+                int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
+                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
+                int id0=0,id1=0,id2=0,id3=0;
+                mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
+                c[g][0] = fmaf((float)id0, dw0 * dx0, c[g][0]); c[g][1] = fmaf((float)id1, dw0 * dx1, c[g][1]);
+                c[g][2] = fmaf((float)id2, dw1 * dx0, c[g][2]); c[g][3] = fmaf((float)id3, dw1 * dx1, c[g][3]);
+            }
+        }
+    } else if constexpr (GTYPE == GGML_TYPE_IQ1_M) {
+        const s8tc_stile_iq1_m* st = reinterpret_cast<const s8tc_stile_iq1_m*>(base) + st_idx;
+        const uint32_t* gtbl = reinterpret_cast<const uint32_t*>(iq1s_grid_gpu);
+        float db0 = stile_iq1m_db(st, gid), db1 = stile_iq1m_db(st, gid + 8);
+        #pragma unroll 4
+        for (int sub8 = 0; sub8 < 8; ++sub8) {
+            uint32_t a0, a1, a2, a3;
+            float s00, s01, s10, s11;
+            stile_iq1m_regs(st, sub8, gid, gth, db0, db1, gtbl, a0, a1, a2, a3, s00, s01, s10, s11);
+            int soff = sub8 * 8;
+            #pragma unroll
+            for (int g = 0; g < NG; ++g) {
+                const int tbase = tb0 + 8 * g;
+                if (tbase >= m) break;
+                int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
+                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
+                int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
+                mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
+                mma_m16n8k16_s8(ih0,ih1,ih2,ih3, a2,a3, b1);
+                c[g][0] = fmaf(fmaf((float)ih0, s01, (float)id0 * s00), dx0, c[g][0]);
+                c[g][1] = fmaf(fmaf((float)ih1, s01, (float)id1 * s00), dx1, c[g][1]);
+                c[g][2] = fmaf(fmaf((float)ih2, s11, (float)id2 * s10), dx0, c[g][2]);
+                c[g][3] = fmaf(fmaf((float)ih3, s11, (float)id3 * s10), dx1, c[g][3]);
+            }
+        }
     }
 }
 
@@ -923,7 +1151,8 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_stile(
                             (GTYPE == GGML_TYPE_IQ2_XS) ? 1024 :
                             (GTYPE == GGML_TYPE_IQ2_XXS) ? 512 :
                             (GTYPE == GGML_TYPE_IQ3_S) ? 512 :
-                            (GTYPE == GGML_TYPE_IQ3_XXS) ? 256 : 1;
+                            (GTYPE == GGML_TYPE_IQ3_XXS) ? 256 :
+                            (GTYPE == GGML_TYPE_IQ1_S || GTYPE == GGML_TYPE_IQ1_M) ? 2048 : 1;
     __shared__ __align__(16) uint32_t s_tbl[TBL_U32];
     if constexpr (TBL_U32 > 1) {
         const uint32_t* gsrc = nullptr;
@@ -932,6 +1161,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_stile(
         else if constexpr (GTYPE == GGML_TYPE_IQ2_XXS) gsrc = reinterpret_cast<const uint32_t*>(iq2xxs_grid);
         else if constexpr (GTYPE == GGML_TYPE_IQ3_S) gsrc = iq3s_grid;
         else if constexpr (GTYPE == GGML_TYPE_IQ3_XXS) gsrc = iq3xxs_grid;
+        else if constexpr (GTYPE == GGML_TYPE_IQ1_S || GTYPE == GGML_TYPE_IQ1_M) gsrc = iq1s_grid_gpu;
         constexpr int N4 = TBL_U32 / 4;
         uint4* s4 = reinterpret_cast<uint4*>(s_tbl);
         const uint4* g4 = reinterpret_cast<const uint4*>(gsrc);
@@ -1022,7 +1252,8 @@ __global__ void __launch_bounds__(128) k_moe_down_s8tc_stile(
                             (GTYPE == GGML_TYPE_IQ2_XS) ? 1024 :
                             (GTYPE == GGML_TYPE_IQ2_XXS) ? 512 :
                             (GTYPE == GGML_TYPE_IQ3_S) ? 512 :
-                            (GTYPE == GGML_TYPE_IQ3_XXS) ? 256 : 1;
+                            (GTYPE == GGML_TYPE_IQ3_XXS) ? 256 :
+                            (GTYPE == GGML_TYPE_IQ1_S || GTYPE == GGML_TYPE_IQ1_M) ? 2048 : 1;
     __shared__ __align__(16) uint32_t s_tbl[TBL_U32];
     if constexpr (TBL_U32 > 1) {
         const uint32_t* gsrc = nullptr;
@@ -1031,6 +1262,7 @@ __global__ void __launch_bounds__(128) k_moe_down_s8tc_stile(
         else if constexpr (GTYPE == GGML_TYPE_IQ2_XXS) gsrc = reinterpret_cast<const uint32_t*>(iq2xxs_grid);
         else if constexpr (GTYPE == GGML_TYPE_IQ3_S) gsrc = iq3s_grid;
         else if constexpr (GTYPE == GGML_TYPE_IQ3_XXS) gsrc = iq3xxs_grid;
+        else if constexpr (GTYPE == GGML_TYPE_IQ1_S || GTYPE == GGML_TYPE_IQ1_M) gsrc = iq1s_grid_gpu;
         constexpr int N4 = TBL_U32 / 4;
         uint4* s4 = reinterpret_cast<uint4*>(s_tbl);
         const uint4* g4 = reinterpret_cast<const uint4*>(gsrc);
