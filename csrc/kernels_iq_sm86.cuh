@@ -2440,7 +2440,8 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     const float* __restrict__ scores, // [B, scores_stride]
     int* __restrict__ topk_grp,       // [B, 512]
     const int* __restrict__ d_base_pos, int base_pos_imm, int scores_stride,
-    const TreeSpecIQ* __restrict__ tree_spec = nullptr
+    const TreeSpecIQ* __restrict__ tree_spec = nullptr,
+    const float* __restrict__ pre_lmax = nullptr, int pre_lmax_stride = 0
 ) {
     constexpr int GRP_BUDGET = 512;
     int base_pos = ((d_base_pos != nullptr) ? d_base_pos[0] : 0) + base_pos_imm;
@@ -2465,8 +2466,13 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
     __shared__ int s_topk[GRP_BUDGET];
 
     float lmax = 0.0f;
-    for (int i = tid; i < valid_g; i += 512) lmax = fmaxf(lmax, sc[i]);
-    lmax = warp_reduce_max(lmax);
+    if (pre_lmax != nullptr) {
+        float v = (tid < pre_lmax_stride) ? pre_lmax[(size_t)b * pre_lmax_stride + tid] : 0.0f;
+        lmax = warp_reduce_max(v);
+    } else {
+        for (int i = tid; i < valid_g; i += 512) lmax = fmaxf(lmax, sc[i]);
+        lmax = warp_reduce_max(lmax);
+    }
     if ((tid & 31) == 0) s_max[tid >> 5] = lmax;
     if (tid < 256) s_hist[tid] = 0;
     s_topk[tid] = 0x7FFFFFFF;
@@ -3373,6 +3379,24 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage2_gate_q8(
     int qh = blockIdx.y;
     int d  = threadIdx.x; // 0..255
     size_t base = ((size_t)b * 16 + qh) * n_splits;
+
+    if (n_splits == 1 && out_q8 == nullptr) {
+        float lp = part_l[base];
+        float val = 0.0f;
+        if (lp > 0.0f) {
+            float acc1 = part_O[base * 256 + d];
+            float gv = sigmoid_f32(__bfloat162float(gate[((size_t)b * 16 + qh) * 256 + d]));
+            val = (acc1 / lp) * gv;
+        }
+        __nv_bfloat16 vb = __float2bfloat16(val);
+        if constexpr (OUT_HALF) {
+            reinterpret_cast<half*>(out_bf16)[((size_t)b * 16 + qh) * 256 + d] =
+                __float2half_rn(__bfloat162float(vb));
+        } else {
+            out_bf16[((size_t)b * 16 + qh) * 256 + d] = vb;
+        }
+        return;
+    }
 
     float m_max = -1e30f;
     for (int sp = 0; sp < n_splits; ++sp) m_max = fmaxf(m_max, part_m[base + sp]);

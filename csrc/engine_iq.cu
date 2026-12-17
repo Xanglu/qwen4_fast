@@ -1150,6 +1150,7 @@ struct Qwen4IQEngine {
     int8_t* d_idx_q_s8 = nullptr;
     float*  d_idx_q_sc = nullptr;
     float*  d_qsa_scores = nullptr; // [max_b_scores, max_groups]
+    float*  d_qsa_lmax = nullptr;   // [idx_batch, 512] partial max per score warp
     int*    d_qsa_topk   = nullptr; // [pf_chunk, 512]
     float *d_part_O = nullptr, *d_part_m = nullptr, *d_part_l = nullptr;
 
@@ -1855,6 +1856,7 @@ struct Qwen4IQEngine {
         const std::string& ple_io, size_t ple_cache_rows, bool prefetch_ple
     ) {
         CUDA_CHECK(cudaStreamCreate(&stream));
+        CUDA_CHECK(cudaMalloc(&d_qsa_lmax, (size_t)128 * 512 * sizeof(float)));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_copy, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_adapt, cudaStreamNonBlocking));
@@ -4008,9 +4010,11 @@ struct Qwen4IQEngine {
                             k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
                                 d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
                                 d_idx_k_grp[qi], d_idx_k_sc[qi], d_qsa_scores,
-                                pos_ptr, pos_imm + q0, max_groups, qb);
+                                pos_ptr, pos_imm + q0, max_groups, qb,
+                                d_qsa_lmax, n_sp * 4);
                             k_qsa_topk_512grp_iq<<<qb, 512, 0, stream>>>(
-                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups, nullptr);
+                                d_qsa_scores, d_qsa_topk + (size_t)q0 * 512, pos_ptr, pos_imm + q0, max_groups, nullptr,
+                                d_qsa_lmax, n_sp * 4);
                         }
                     }
                     topk_arg = d_qsa_topk;

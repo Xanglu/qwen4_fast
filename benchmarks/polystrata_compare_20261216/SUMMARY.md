@@ -546,3 +546,38 @@ Validation:
   (`parity_long_after_opt8.log`, `ALL_1TO1: True`).
 - Fill/suffix IDs unchanged.
 - Receipts: `fix13_pair.log`, `fix13.log`; `experiments.tsv` (exp021).
+
+
+## Wave 9: stage2 fast path + topk partial-max fusion + GDN pair-permuted layout (2026-12-17)
+
+1. **QSA stage2** (`k_qsa_splitkv_stage2_gate_q8`): prefill always uses `n_splits=1` with
+   `out_q8=nullptr`, so a fast path skips the shared split-weight setup, two barriers and
+   loops; exact same `val = (O/l)*sigmoid(gate)` and bf16->half rounding. 4.3 -> 2.9 ms.
+2. **Indexer score/topk**: `k_qsa_idx_score_s8tc_batched` now tracks per-token max over valid
+   groups per warp and writes `lmax_part[q*4+wid]`; `k_qsa_topk_512grp_iq` reduces those
+   partials (float max is associative) instead of re-reading all scores for pass 1.
+   15.2 -> 13.8 ms.
+3. **GDN WY prep/state pair-permuted layout**: `W_chunk`, `U_tilde`, `Q_scaled`, `M_qk` store
+   each 16-bf16 chunk in transformed pair order `dst = ((src_pair & 3) << 1) | (src_pair >> 2)`,
+   matching the MMA fragment's (k0..k7, k8..k15) pairs. State kernel U/C/M fragment loads
+   become single `uint2` (8 B) loads; prep writer/reader maps pairs with `wy_perm_dcol`.
+   Standalone state 0.787 -> 0.623 ms/layer (hash `4ff912a048a21783` identical); engine
+   `gdn_wy_state` 22.7 -> 17.9 ms.
+
+Final measurements (default flags, no profile):
+
+| Metric | exp021 (before) | exp022 (after) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.500 s / 5,777.3 tok/s | **4.485 s / 5,796.6 tok/s** |
+| Fill 55K TTFT / prefill | 5.265 s / 5,778.9 tok/s | **5.262 s / 5,782.0 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.602 s / 5,771.3 tok/s | **0.601 s / 5,776.1 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 0.663 s / 5,727.7 tok/s | **0.664 s / 5,721.0 tok/s** |
+| Profile total (26K suffix) | 599.6 ms | **587.6 ms** |
+
+Validation:
+- Gate A edge parity (`nospec == dflash2 == hybrid`, 7 lengths x16 on `iq2s_abl`): **0-diff PASS**
+  (`parity_after_opt9.log`, `parity_logs_after_opt9/`).
+- Long-output 1:1 parity: 3,072/3,072 tokens identical to PolyStrata
+  (`parity_long_after_opt9.log`, `ALL_1TO1: True`).
+- Fill/suffix IDs unchanged.
+- Receipts: `fix16_pair.log`, `fix16.log`; `experiments.tsv` (exp022).
