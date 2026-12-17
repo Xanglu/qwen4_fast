@@ -795,12 +795,13 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
 template<int GTYPE> struct stile_xds_t { using type = float; };
 template<> struct stile_xds_t<GGML_TYPE_Q4_K> { using type = half2; };
 
-template<int GTYPE, int NG = 4, bool FULL = false>
+template<int GTYPE, int NG = 4, bool FULL = false, bool SGRID = false>
 __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
     const uint8_t* __restrict__ base, int st_idx, int lane, int gid, int gth, int tb0, int m,
     const int sXq[64][68], const typename stile_xds_t<GTYPE>::type sXds[8][64],
     float c[NG][4]
 ) {
+    extern __shared__ uint32_t s_grid_dyn[];
     if constexpr (GTYPE == GGML_TYPE_IQ4_XS) {
         const s8tc_stile_iq4_xs* st = reinterpret_cast<const s8tc_stile_iq4_xs*>(base) + st_idx;
         float d0 = __half2float(st->d[gid]), d1 = __half2float(st->d[gid + 8]);
@@ -865,6 +866,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         }
     } else if constexpr (GTYPE == GGML_TYPE_IQ3_XXS) {
         const s8tc_stile_iq3_xxs* st = reinterpret_cast<const s8tc_stile_iq3_xxs*>(base) + st_idx;
+        const uint32_t* gtab = SGRID ? s_grid_dyn : iq3xxs_grid;
         float d0 = __half2float(st->d[gid]), d1 = __half2float(st->d[gid + 8]);
         int sh_lo = (gth >> 1) * 7;
         int sh_hi = sh_lo + 14;
@@ -883,10 +885,10 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
             int sa2 = __vcmpne4((int)(sh0 & smask), 0);
             int sa1 = __vcmpne4((int)(sl1 & smask), 0);
             int sa3 = __vcmpne4((int)(sh1 & smask), 0);
-            uint32_t a0 = iq_sign4_apply((uint32_t)(iq3xxs_grid[(qw      ) & 0xFFu]), (uint32_t)sa0);
-            uint32_t a2 = iq_sign4_apply((uint32_t)(iq3xxs_grid[(qw >>  8) & 0xFFu]), (uint32_t)sa2);
-            uint32_t a1 = iq_sign4_apply((uint32_t)(iq3xxs_grid[(qw >> 16) & 0xFFu]), (uint32_t)sa1);
-            uint32_t a3 = iq_sign4_apply((uint32_t)(iq3xxs_grid[(qw >> 24) & 0xFFu]), (uint32_t)sa3);
+            uint32_t a0 = iq_sign4_apply((uint32_t)(gtab[(qw      ) & 0xFFu]), (uint32_t)sa0);
+            uint32_t a2 = iq_sign4_apply((uint32_t)(gtab[(qw >>  8) & 0xFFu]), (uint32_t)sa2);
+            uint32_t a1 = iq_sign4_apply((uint32_t)(gtab[(qw >> 16) & 0xFFu]), (uint32_t)sa1);
+            uint32_t a3 = iq_sign4_apply((uint32_t)(gtab[(qw >> 24) & 0xFFu]), (uint32_t)sa3);
             int soff = sub8 * 8;
             #pragma unroll
             for (int g = 0; g < NG; ++g) {
@@ -905,6 +907,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         }
     } else if constexpr (GTYPE == GGML_TYPE_IQ3_S) {
         const s8tc_stile_iq3_s* st = reinterpret_cast<const s8tc_stile_iq3_s*>(base) + st_idx;
+        const uint32_t* gtab = SGRID ? s_grid_dyn : iq3s_grid;
         float d0 = __half2float(st->d[gid]), d1 = __half2float(st->d[gid + 8]);
         uint32_t sc0 = st->sc[gid], sc1 = st->sc[gid + 8];
         int sh_lo = gth * 4, sh_hi = 16 + gth * 4;
@@ -920,10 +923,10 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
             uint32_t idx2 = __byte_perm(qw, 0u, 0x4441u) | ((qh0s << 4) & 0x100u);
             uint32_t idx1 = __byte_perm(qw, 0u, 0x4442u) | ((qh1s << 8) & 0x100u);
             uint32_t idx3 = __byte_perm(qw, 0u, 0x4443u) | ((qh1s << 4) & 0x100u);
-            uint32_t a0 = iq_sign4_apply_fused((uint32_t)iq3s_grid[idx0], sg0, sh_lo);
-            uint32_t a2 = iq_sign4_apply_fused((uint32_t)iq3s_grid[idx2], sg0, sh_hi);
-            uint32_t a1 = iq_sign4_apply_fused((uint32_t)iq3s_grid[idx1], sg1, sh_lo);
-            uint32_t a3 = iq_sign4_apply_fused((uint32_t)iq3s_grid[idx3], sg1, sh_hi);
+            uint32_t a0 = iq_sign4_apply_fused((uint32_t)gtab[idx0], sg0, sh_lo);
+            uint32_t a2 = iq_sign4_apply_fused((uint32_t)gtab[idx2], sg0, sh_hi);
+            uint32_t a1 = iq_sign4_apply_fused((uint32_t)gtab[idx1], sg1, sh_lo);
+            uint32_t a3 = iq_sign4_apply_fused((uint32_t)gtab[idx3], sg1, sh_hi);
             int soff = sub8 * 8;
             #pragma unroll
             for (int g = 0; g < NG; ++g) {
@@ -942,7 +945,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         }
     } else if constexpr (GTYPE == GGML_TYPE_IQ2_S) {
         const s8tc_stile_iq2_s* st = reinterpret_cast<const s8tc_stile_iq2_s*>(base) + st_idx;
-        const uint32_t* g_u32 = reinterpret_cast<const uint32_t*>(iq2s_grid);
+        const uint32_t* g_u32 = SGRID ? s_grid_dyn : reinterpret_cast<const uint32_t*>(iq2s_grid);
         float d0 = __half2float(st->d[gid]), d1 = __half2float(st->d[gid + 8]);
         int l_lo = gth >> 1, wh = gth & 1;
         int qh_sh = l_lo * 2;
@@ -989,7 +992,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         }
     } else if constexpr (GTYPE == GGML_TYPE_IQ2_XS) {
         const s8tc_stile_iq2_xs* st = reinterpret_cast<const s8tc_stile_iq2_xs*>(base) + st_idx;
-        const uint32_t* g_u32 = reinterpret_cast<const uint32_t*>(iq2xs_grid);
+        const uint32_t* g_u32 = SGRID ? s_grid_dyn : reinterpret_cast<const uint32_t*>(iq2xs_grid);
         float d0 = __half2float(st->d[gid]), d1 = __half2float(st->d[gid + 8]);
         int l_lo = gth >> 1, wh = gth & 1;
         int q_sh = l_lo * 16;
@@ -1035,7 +1038,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         }
     } else if constexpr (GTYPE == GGML_TYPE_IQ2_XXS) {
         const s8tc_stile_iq2_xxs* st = reinterpret_cast<const s8tc_stile_iq2_xxs*>(base) + st_idx;
-        const uint32_t* g_u32 = reinterpret_cast<const uint32_t*>(iq2xxs_grid);
+        const uint32_t* g_u32 = SGRID ? s_grid_dyn : reinterpret_cast<const uint32_t*>(iq2xxs_grid);
         float d0 = __half2float(st->d[gid]), d1 = __half2float(st->d[gid + 8]);
         int l_lo = gth >> 1, wh = gth & 1;
         int q_sh = l_lo * 8;
@@ -1073,7 +1076,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         }
     } else if constexpr (GTYPE == GGML_TYPE_IQ1_S) {
         const s8tc_stile_iq1_s* st = reinterpret_cast<const s8tc_stile_iq1_s*>(base) + st_idx;
-        const uint32_t* gtbl = reinterpret_cast<const uint32_t*>(iq1s_grid_gpu);
+        const uint32_t* gtbl = SGRID ? s_grid_dyn : reinterpret_cast<const uint32_t*>(iq1s_grid_gpu);
         float d0 = __half2float(st->d[gid]) * 0.125f;
         float d1 = __half2float(st->d[gid + 8]) * 0.125f;
         #pragma unroll 4
@@ -1097,7 +1100,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         }
     } else if constexpr (GTYPE == GGML_TYPE_IQ1_M) {
         const s8tc_stile_iq1_m* st = reinterpret_cast<const s8tc_stile_iq1_m*>(base) + st_idx;
-        const uint32_t* gtbl = reinterpret_cast<const uint32_t*>(iq1s_grid_gpu);
+        const uint32_t* gtbl = SGRID ? s_grid_dyn : reinterpret_cast<const uint32_t*>(iq1s_grid_gpu);
         float db0 = stile_iq1m_db(st, gid), db1 = stile_iq1m_db(st, gid + 8);
         #pragma unroll 4
         for (int sub8 = 0; sub8 < 8; ++sub8) {
@@ -1526,11 +1529,29 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
     const int* __restrict__ tile_cnt,
     const int* __restrict__ n_tiles_ptr,
     const int* __restrict__ sorted_tok,
-    const block_q8_1* __restrict__ x_q8,
-    block_q8_1* __restrict__ inter_q8,
+    const int8_t* __restrict__ x_qs,
+    const half2* __restrict__ x_ds,
+    int8_t* __restrict__ inter_qs,
+    half2* __restrict__ inter_ds,
     size_t up_off
 ) {
     int n_tiles = n_tiles_ptr[0];
+    if (blockIdx.y >= (unsigned)n_tiles) return;
+    extern __shared__ uint32_t s_grid_dyn[];
+    {
+        const uint32_t* gsrc = nullptr; int gn = 0;
+        if constexpr (GTYPE == GGML_TYPE_IQ3_XXS) { gsrc = reinterpret_cast<const uint32_t*>(iq3xxs_grid); gn = 256; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ3_S) { gsrc = reinterpret_cast<const uint32_t*>(iq3s_grid); gn = 512; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ2_S) { gsrc = reinterpret_cast<const uint32_t*>(iq2s_grid); gn = 2048; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ2_XS) { gsrc = reinterpret_cast<const uint32_t*>(iq2xs_grid); gn = 1024; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ2_XXS) { gsrc = reinterpret_cast<const uint32_t*>(iq2xxs_grid); gn = 512; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ1_S || GTYPE == GGML_TYPE_IQ1_M) { gsrc = reinterpret_cast<const uint32_t*>(iq1s_grid_gpu); gn = 2048; }
+        if (gn > 0) {
+            for (int i = (int)threadIdx.x; i < gn; i += 256) s_grid_dyn[i] = gsrc[i];
+            __syncthreads();
+        }
+    }
+
     int blk_pair = blockIdx.x;
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     int gid = lane >> 2, gth = lane & 3;
@@ -1566,15 +1587,17 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
                 int off = s8 * 8;
                 if (t < m) {
                     int tok = sorted_tok[start + t];
-                    const block_q8_1* bx = x_q8 + (size_t)tok * 64 + kbx * 8 + s8;
-                    const int* q = reinterpret_cast<const int*>(bx->qs);
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) sXq[t][off + j] = q[j];
-                    if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = bx->ds;
-                    else sXds[s8][t] = __low2float(bx->ds);
+                    const uint4* src = reinterpret_cast<const uint4*>(x_qs + (size_t)tok * HIDDEN_SIZE + kbx * 256 + s8 * 32);
+                    uint4 q0 = src[0], q1 = src[1];
+                    reinterpret_cast<uint4*>(&sXq[t][off])[0] = q0;
+                    reinterpret_cast<uint4*>(&sXq[t][off])[1] = q1;
+                    half2 ds = x_ds[(size_t)tok * 64 + kbx * 8 + s8];
+                    if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = ds;
+                    else sXds[s8][t] = __low2float(ds);
                 } else {
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) sXq[t][off + j] = 0;
+                    uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(&sXq[t][off])[0] = z;
+                    reinterpret_cast<uint4*>(&sXq[t][off])[1] = z;
                     if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = __floats2half2_rn(0.0f, 0.0f);
                     else sXds[s8][t] = 0.0f;
                 }
@@ -1583,9 +1606,9 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
 
             if (m > 0) {
                 if (m > 56)
-                    stile_kbx_mma_4x8_smem<GTYPE, 8, true>(base_m, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
+                    stile_kbx_mma_4x8_smem<GTYPE, 8, true, true>(base_m, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
                 else
-                    stile_kbx_mma_4x8_smem<GTYPE, 8, false>(base_m, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
+                    stile_kbx_mma_4x8_smem<GTYPE, 8, false, true>(base_m, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
             }
             __syncthreads();
         }
@@ -1622,9 +1645,9 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
                 int sq = q;
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
-                block_q8_1* dst = inter_q8 + (size_t)(start + t) * 16 + blk;
-                dst->qs[lane] = (int8_t)q;
-                if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sq);
+                int pos_i = start + t;
+                inter_qs[(size_t)pos_i * MOE_INTER + blk * 32 + lane] = (int8_t)q;
+                if (lane == 0) inter_ds[(size_t)pos_i * 16 + blk] = __floats2half2_rn(d, d * (float)sq);
             }
             __syncthreads();
         }
@@ -1641,11 +1664,28 @@ __global__ void __launch_bounds__(256, 3) k_moe_down_s8tc_pf_stile4(
     const int* __restrict__ sorted_tok,
     const int* __restrict__ sorted_slot,
     const float* __restrict__ topk_w,
-    const block_q8_1* __restrict__ inter_q8,
+    const int8_t* __restrict__ inter_qs,
+    const half2* __restrict__ inter_ds,
     float* __restrict__ moe_part8,
     size_t dn_off
 ) {
     int n_tiles = n_tiles_ptr[0];
+    if (blockIdx.y >= (unsigned)n_tiles) return;
+    extern __shared__ uint32_t s_grid_dyn[];
+    {
+        const uint32_t* gsrc = nullptr; int gn = 0;
+        if constexpr (GTYPE == GGML_TYPE_IQ3_XXS) { gsrc = reinterpret_cast<const uint32_t*>(iq3xxs_grid); gn = 256; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ3_S) { gsrc = reinterpret_cast<const uint32_t*>(iq3s_grid); gn = 512; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ2_S) { gsrc = reinterpret_cast<const uint32_t*>(iq2s_grid); gn = 2048; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ2_XS) { gsrc = reinterpret_cast<const uint32_t*>(iq2xs_grid); gn = 1024; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ2_XXS) { gsrc = reinterpret_cast<const uint32_t*>(iq2xxs_grid); gn = 512; }
+        else if constexpr (GTYPE == GGML_TYPE_IQ1_S || GTYPE == GGML_TYPE_IQ1_M) { gsrc = reinterpret_cast<const uint32_t*>(iq1s_grid_gpu); gn = 2048; }
+        if (gn > 0) {
+            for (int i = (int)threadIdx.x; i < gn; i += 256) s_grid_dyn[i] = gsrc[i];
+            __syncthreads();
+        }
+    }
+
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     int gid = lane >> 2, gth = lane & 3;
     int sub  = wid >> 2;     // 0/1: two 64-row blocks share the staged X tile
@@ -1676,15 +1716,18 @@ __global__ void __launch_bounds__(256, 3) k_moe_down_s8tc_pf_stile4(
                 int s8  = idx & 7;
                 int off = s8 * 8;
                 if (t < m) {
-                    const block_q8_1* bx = inter_q8 + (size_t)(start + t) * 16 + kbx * 8 + s8;
-                    const int* q = reinterpret_cast<const int*>(bx->qs);
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) sXq[t][off + j] = q[j];
-                    if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = bx->ds;
-                    else sXds[s8][t] = __low2float(bx->ds);
+                    size_t pos_i = (size_t)(start + t);
+                    const uint4* src = reinterpret_cast<const uint4*>(inter_qs + pos_i * MOE_INTER + kbx * 256 + s8 * 32);
+                    uint4 q0 = src[0], q1 = src[1];
+                    reinterpret_cast<uint4*>(&sXq[t][off])[0] = q0;
+                    reinterpret_cast<uint4*>(&sXq[t][off])[1] = q1;
+                    half2 ds = inter_ds[pos_i * 16 + kbx * 8 + s8];
+                    if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = ds;
+                    else sXds[s8][t] = __low2float(ds);
                 } else {
-                    #pragma unroll
-                    for (int j = 0; j < 8; ++j) sXq[t][off + j] = 0;
+                    uint4 z = make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(&sXq[t][off])[0] = z;
+                    reinterpret_cast<uint4*>(&sXq[t][off])[1] = z;
                     if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = __floats2half2_rn(0.0f, 0.0f);
                     else sXds[s8][t] = 0.0f;
                 }
@@ -1693,9 +1736,9 @@ __global__ void __launch_bounds__(256, 3) k_moe_down_s8tc_pf_stile4(
 
             if (m > 0) {
                 if (m > 56)
-                    stile_kbx_mma_4x8_smem<GTYPE, 8, true>(base, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
+                    stile_kbx_mma_4x8_smem<GTYPE, 8, true, true>(base, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
                 else
-                    stile_kbx_mma_4x8_smem<GTYPE, 8, false>(base, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
+                    stile_kbx_mma_4x8_smem<GTYPE, 8, false, true>(base, st0 + kbx, lane, gid, gth, 0, m, sXq, sXds, c);
             }
             __syncthreads();
         }

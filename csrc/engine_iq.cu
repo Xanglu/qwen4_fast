@@ -1284,6 +1284,13 @@ struct Qwen4IQEngine {
         Q4_SCRATCH_PTR_LIST(X)
 #undef X
     }
+    // Prefill-only split aligned Q8 layout aliasing the legacy block_q8_1 slabs.
+    // Each token's qs bytes are contiguous 2 KB-aligned, with scales stored in a
+    // separate half2 array (scale.x = d, scale.y = d * sum(qs) for Q4_K paths).
+    int8_t* pf_x_qs() const { return reinterpret_cast<int8_t*>(d_q8_2048); }
+    half2*  pf_x_ds() const { return reinterpret_cast<half2*>(reinterpret_cast<uint8_t*>(d_q8_2048) + (size_t)pf_chunk * HIDDEN_SIZE); }
+    int8_t* pf_inter_qs() const { return reinterpret_cast<int8_t*>(d_moe_inter_q8); }
+    half2*  pf_inter_ds() const { return reinterpret_cast<half2*>(reinterpret_cast<uint8_t*>(d_moe_inter_q8) + (size_t)pf_chunk * 8 * MOE_INTER); }
 
     void alloc_scratch_set(ScratchSet& S, int C, bool big_set) {
         S.p = ScratchPtrs{};
@@ -2884,10 +2891,10 @@ struct Qwen4IQEngine {
                 if (gtype_supports_moe_stile(gt)) {
                     q4iq::launch_moe_gu_pf_stile4(gt, 16, 1, stream,
                         nullptr, nullptr, nullptr, nullptr, d_pf_n_tiles[0],
-                        nullptr, nullptr, nullptr, layers[l].up_off);
+                        nullptr, nullptr, nullptr, nullptr, nullptr, layers[l].up_off);
                 } else if (gtype_supports_moe_s8tc(gt)) {
                     #define CALL_WARM_GU(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(1, 16), 256, 0, stream>>>( \
-                        nullptr, nullptr, nullptr, nullptr, d_pf_n_tiles[0], nullptr, nullptr, nullptr, 0, 0)
+                        nullptr, nullptr, nullptr, nullptr, d_pf_n_tiles[0], nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0)
                     DISPATCH_MOE_S8TC_TYPE(gt, CALL_WARM_GU);
                     #undef CALL_WARM_GU
                 }
@@ -2898,10 +2905,10 @@ struct Qwen4IQEngine {
                 if (gtype_supports_moe_stile(dt)) {
                     q4iq::launch_moe_down_pf_stile4(dt, 64, 1, stream,
                         nullptr, nullptr, nullptr, nullptr, d_pf_n_tiles[0],
-                        nullptr, nullptr, nullptr, nullptr, nullptr, layers[l].dn_off);
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, layers[l].dn_off);
                 } else if (gtype_supports_moe_s8tc(dt)) {
                     #define CALL_WARM_DN(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(1, 64), 256, 0, stream>>>( \
-                        nullptr, nullptr, nullptr, nullptr, d_pf_n_tiles[0], nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0)
+                        nullptr, nullptr, nullptr, nullptr, d_pf_n_tiles[0], nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0)
                     DISPATCH_MOE_S8TC_TYPE(dt, CALL_WARM_DN);
                     #undef CALL_WARM_DN
                 }
@@ -3653,7 +3660,11 @@ struct Qwen4IQEngine {
         };
 
         // Wave 7: Fused 80x HC Up + Mix + Q8_1 (eliminates 80 launches + 20 MB/step d_hc_up!)
-        auto run_hc_up_mix = [&](const GMat& W_up, block_q8_1* q8_out) {
+        auto run_hc_up_mix = [&](const GMat& W_up, block_q8_1* q8_out, bool split_out = false) {
+            const bool do_split_out = split_out && !exact_path && q8_out != nullptr &&
+                W_up.is_s8tc && W_up.N == HC_DIM && W_up.K == HC_LOW_RANK && d_moe_inter_q8 != nullptr;
+            int8_t* split_qs = do_split_out ? reinterpret_cast<int8_t*>(q8_out) : nullptr;
+            half2*  split_ds = do_split_out ? pf_x_ds() : nullptr;
             if (exact_path && W_up.is_s8tc && W_up.N == HC_DIM && W_up.K == HC_LOW_RANK) {
                 #define CALL_HC_UM_1(GT) k_hc_up_mix_q8_fused<GT, 1><<<dim3((B + 7) / 8, 64),   256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
                 #define CALL_HC_UM_2(GT) k_hc_up_mix_q8_fused<GT, 2><<<dim3((B + 15) / 16, 64), 256, 0, stream>>>(W_up.ptr, d_q8_256, d_normed, d_mixed, q8_out, B)
@@ -3682,7 +3693,8 @@ struct Qwen4IQEngine {
                     int seg = (n_batches >= 12) ? pf_hc_um_seg : ((n_batches >= 4) ? 2 : 1);
                     k_hc_up_mix_q8_persist<<<dim3(64, seg), 256, 0, stream>>>(
                         W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8),
-                        reinterpret_cast<const half*>(d_normed), d_mixed, q8_out, B);
+                        reinterpret_cast<const half*>(d_normed), d_mixed,
+                        do_split_out ? nullptr : q8_out, B, split_qs, split_ds);
                 } else {
                 static const int pf_hc_um_bt = []() {
                     const char* e = std::getenv("QWEN4_HC_UP_BT");
@@ -3690,11 +3702,11 @@ struct Qwen4IQEngine {
                     return (v == 8) ? 8 : ((v == 4) ? 4 : 2);
                 }();
                 #define CALL_HC_UM_PF2(GT) k_hc_up_mix_q8_fused<GT, 2, true><<<dim3((B + 15) / 16, 64), 256, 0, stream>>>( \
-                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, q8_out, B)
+                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds)
                 #define CALL_HC_UM_PF4(GT) k_hc_up_mix_q8_fused<GT, 4, true><<<dim3((B + 31) / 32, 64), 256, 0, stream>>>( \
-                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, q8_out, B)
+                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds)
                 #define CALL_HC_UM_PF8(GT) k_hc_up_mix_q8_fused<GT, 8, true><<<dim3((B + 63) / 64, 64), 256, 0, stream>>>( \
-                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, q8_out, B)
+                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds)
                 if      (pf_hc_um_bt == 8) { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF8); }
                 else if (pf_hc_um_bt == 4) { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF4); }
                 else                       { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF2); }
@@ -4127,7 +4139,7 @@ struct Qwen4IQEngine {
             // FFN Hyper-Connection Input Mix (always emit d_q8_2048 for MoE_GU!)
             run_hc_down_inj(lw.mhc_down_inj);
             pf_mark("hc_ffn_down");
-            run_hc_up_mix(lw.mhc_up, d_q8_2048);
+            run_hc_up_mix(lw.mhc_up, d_q8_2048, !exact_path);
 
             pf_mark("hc_in");
             sec_mark(stream);
@@ -4402,7 +4414,7 @@ struct Qwen4IQEngine {
                                 q4iq::launch_moe_gu_pf_stile4(lw.gu_type, 16, pf_grid_y, stream,
                                     d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx],
                                     d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok,
-                                    d_q8_2048, d_moe_inter_q8, lw.up_off);
+                                    pf_x_qs(), pf_x_ds(), pf_inter_qs(), pf_inter_ds(), lw.up_off);
                             } else {
                                 // Non-stile gate/up quant (e.g. IQ1_S/IQ1_M): the generic s8tc
                                 // tile kernel consumes the same staged pointer table and
@@ -4410,14 +4422,14 @@ struct Qwen4IQEngine {
                                 #define CALL_MOE_GU_PF_PRED(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(pf_grid_y, 16), 256, 0, stream>>>( \
                                     d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx], \
                                     d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok, \
-                                    d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                                    pf_x_qs(), pf_x_ds(), pf_inter_qs(), pf_inter_ds(), lw.gu_row_bytes, lw.up_off)
                                 DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_PF_PRED);
                                 #undef CALL_MOE_GU_PF_PRED
                             }
                             q4iq::launch_moe_down_pf_stile4(lw.dn_type, 64, pf_grid_y, stream,
                                 d_pf_stage_ptrs[0], d_pf_tile_exp[idx], d_pf_tile_start[idx],
                                 d_pf_tile_cnt[idx], d_pf_n_tiles[idx], d_sorted_tok, d_sorted_slot,
-                                d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off);
+                                d_topk_w, pf_inter_qs(), pf_inter_ds(), d_moe_part8, lw.dn_off);
                         };
                         pf_mark("moe_class");
                         static const bool pf_dbg = std::getenv("QWEN4_PF_DEBUG") != nullptr;
@@ -4660,18 +4672,18 @@ struct Qwen4IQEngine {
                         if (use_stile_gu) {
                             q4iq::launch_moe_gu_pf_stile4(lw.gu_type, 16, hot_grid, stream,
                                 lw.d_exp_ptrs, d_hot_tile_exp, d_hot_tile_start, d_hot_tile_cnt, d_hot_n_tiles,
-                                d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off);
+                                d_sorted_tok, pf_x_qs(), pf_x_ds(), pf_inter_qs(), pf_inter_ds(), lw.up_off);
                         } else {
-                            #define CALL_MOE_GU_HOTW(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(hot_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_hot_tile_exp, d_hot_tile_start, d_hot_tile_cnt, d_hot_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                            #define CALL_MOE_GU_HOTW(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(hot_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_hot_tile_exp, d_hot_tile_start, d_hot_tile_cnt, d_hot_n_tiles, d_sorted_tok, pf_x_qs(), pf_x_ds(), pf_inter_qs(), pf_inter_ds(), lw.gu_row_bytes, lw.up_off)
                             DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_HOTW);
                             #undef CALL_MOE_GU_HOTW
                         }
                         if (use_stile_dn) {
                             q4iq::launch_moe_down_pf_stile4(lw.dn_type, 64, hot_grid, stream,
                                 lw.d_exp_ptrs, d_hot_tile_exp, d_hot_tile_start, d_hot_tile_cnt, d_hot_n_tiles,
-                                d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off);
+                                d_sorted_tok, d_sorted_slot, d_topk_w, pf_inter_qs(), pf_inter_ds(), d_moe_part8, lw.dn_off);
                         } else {
-                            #define CALL_MOE_DN_HOTW(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(hot_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_hot_tile_exp, d_hot_tile_start, d_hot_tile_cnt, d_hot_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                            #define CALL_MOE_DN_HOTW(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(hot_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_hot_tile_exp, d_hot_tile_start, d_hot_tile_cnt, d_hot_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, pf_inter_qs(), pf_inter_ds(), d_moe_part8, lw.dn_row_bytes, lw.dn_off)
                             DISPATCH_MOE_S8TC_TYPE(lw.dn_type, CALL_MOE_DN_HOTW);
                             #undef CALL_MOE_DN_HOTW
                         }
@@ -4695,9 +4707,9 @@ struct Qwen4IQEngine {
                             q4iq::launch_moe_gu_pf_stile4(lw.gu_type, 16, cg, stream,
                                 d_pf_stage_ptrs[buf], d_pf_tile_exp[buf], d_pf_tile_start[buf],
                                 d_pf_tile_cnt[buf], d_pf_n_tiles[buf], d_sorted_tok,
-                                d_q8_2048, d_moe_inter_q8, lw.up_off);
+                                pf_x_qs(), pf_x_ds(), pf_inter_qs(), pf_inter_ds(), lw.up_off);
                         } else {
-                            #define CALL_MOE_GU_STGW(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(cg, 16), 256, 0, stream>>>(d_pf_stage_ptrs[buf], d_pf_tile_exp[buf], d_pf_tile_start[buf], d_pf_tile_cnt[buf], d_pf_n_tiles[buf], d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                            #define CALL_MOE_GU_STGW(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(cg, 16), 256, 0, stream>>>(d_pf_stage_ptrs[buf], d_pf_tile_exp[buf], d_pf_tile_start[buf], d_pf_tile_cnt[buf], d_pf_n_tiles[buf], d_sorted_tok, pf_x_qs(), pf_x_ds(), pf_inter_qs(), pf_inter_ds(), lw.gu_row_bytes, lw.up_off)
                             DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_STGW);
                             #undef CALL_MOE_GU_STGW
                         }
@@ -4705,9 +4717,9 @@ struct Qwen4IQEngine {
                             q4iq::launch_moe_down_pf_stile4(lw.dn_type, 64, cg, stream,
                                 d_pf_stage_ptrs[buf], d_pf_tile_exp[buf], d_pf_tile_start[buf],
                                 d_pf_tile_cnt[buf], d_pf_n_tiles[buf], d_sorted_tok, d_sorted_slot,
-                                d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off);
+                                d_topk_w, pf_inter_qs(), pf_inter_ds(), d_moe_part8, lw.dn_off);
                         } else {
-                            #define CALL_MOE_DN_STGW(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(cg, 64), 256, 0, stream>>>(d_pf_stage_ptrs[buf], d_pf_tile_exp[buf], d_pf_tile_start[buf], d_pf_tile_cnt[buf], d_pf_n_tiles[buf], d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                            #define CALL_MOE_DN_STGW(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(cg, 64), 256, 0, stream>>>(d_pf_stage_ptrs[buf], d_pf_tile_exp[buf], d_pf_tile_start[buf], d_pf_tile_cnt[buf], d_pf_n_tiles[buf], d_sorted_tok, d_sorted_slot, d_topk_w, pf_inter_qs(), pf_inter_ds(), d_moe_part8, lw.dn_row_bytes, lw.dn_off)
                             DISPATCH_MOE_S8TC_TYPE(lw.dn_type, CALL_MOE_DN_STGW);
                             #undef CALL_MOE_DN_STGW
                         }
@@ -4740,9 +4752,9 @@ struct Qwen4IQEngine {
                     if (use_stile_gu) {
                         q4iq::launch_moe_gu_pf_stile4(lw.gu_type, 16, wl_grid, stream,
                             lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles,
-                            d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.up_off);
+                            d_sorted_tok, pf_x_qs(), pf_x_ds(), pf_inter_qs(), pf_inter_ds(), lw.up_off);
                     } else if (gtype_supports_moe_s8tc(lw.gu_type)) {
-                        #define CALL_MOE_GU_WL(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(wl_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                        #define CALL_MOE_GU_WL(GT) k_moe_gu_silu_s8tc_pf_wl<GT><<<dim3(wl_grid, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, pf_x_qs(), pf_x_ds(), pf_inter_qs(), pf_inter_ds(), lw.gu_row_bytes, lw.up_off)
                         DISPATCH_MOE_S8TC_TYPE(lw.gu_type, CALL_MOE_GU_WL);
                         #undef CALL_MOE_GU_WL
                     } else {
@@ -4753,9 +4765,9 @@ struct Qwen4IQEngine {
                     if (use_stile_dn) {
                         q4iq::launch_moe_down_pf_stile4(lw.dn_type, 64, wl_grid, stream,
                             lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles,
-                            d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off);
+                            d_sorted_tok, d_sorted_slot, d_topk_w, pf_inter_qs(), pf_inter_ds(), d_moe_part8, lw.dn_off);
                     } else if (gtype_supports_moe_s8tc(lw.dn_type)) {
-                        #define CALL_MOE_DN_WL(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(wl_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                        #define CALL_MOE_DN_WL(GT) k_moe_down_s8tc_pf_wl<GT><<<dim3(wl_grid, 64), 256, 0, stream>>>(lw.d_exp_ptrs, d_tile_exp, d_tile_start, d_tile_cnt, d_n_tiles, d_sorted_tok, d_sorted_slot, d_topk_w, pf_inter_qs(), pf_inter_ds(), d_moe_part8, lw.dn_row_bytes, lw.dn_off)
                         DISPATCH_MOE_S8TC_TYPE(lw.dn_type, CALL_MOE_DN_WL);
                         #undef CALL_MOE_DN_WL
                     } else {

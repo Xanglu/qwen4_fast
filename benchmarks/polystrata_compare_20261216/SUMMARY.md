@@ -301,3 +301,46 @@ Validation:
 - Receipts: `final2_pair.log`, `final2_n128_26k.log`, `final2_endckpt_pair.log`,
   `final2_endckpt_n128.log`, `parity_after_async.log` (in this directory),
   `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp014-exp015).
+
+## Wave 3: split-layout MoE stile staging + attention register/occupancy cleanup (2026-12-17)
+
+Further optimization after exp015 (suffix fresh 5.25K/5.17K tok/s, profile 655.6 ms):
+
+1. **Split aligned Q8 prefill layout for MoE X and intermediate:** prefill-only `x_qs`/`x_ds`
+   (2 KiB-aligned contiguous `int8_t` rows + separate `half2` scales) alias the legacy
+   `d_q8_2048`/`d_moe_inter_q8` slabs with zero extra memory. Stile4 GU/down and legacy
+   non-stile `pf_wl` GU/down kernels stage 16/32-byte vectors with `uint4` instead of
+   per-element `block_q8_1` gathers; HC-up fused/persist kernels can emit the split layout
+   directly (`mixed_qs`/`mixed_ds`), fixing the split-output epilogue guard.
+2. **Shared dynamic grid table (`SGRID` in `stile_kbx_mma_4x8_smem`) + early return:**
+   the tile->expert/start/count lookup for `blockIdx.y` is loaded once into shared memory
+   instead of being re-derived per cta, and blocks with `blockIdx.y >= n_tiles` exit early.
+3. **Attention prefill_mixed `mlreg` `__launch_bounds__(128, 8)`:** `m/l` state kept in
+   registers per thread (removed shared `s_m/s_l`), while keeping the original 16-step
+   sequential `psum` shuffle order (the butterfly reorder was verified to break exact
+   long-context prompt fill IDs and was not kept).
+4. **GDN WY prep balanced triangular MMA assignment:** 4 warps each own 2 column tiles and
+   loop over all 4 row tiles (max 20 MMAs/warp vs 8-32 before) with the same per-output
+   accumulation order (bit-exact).
+
+Final measurements with default flags (no profile, async adapt on):
+
+| Metric | exp014/015 (before) | exp016 (after) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.870 s / 5,339.0 tok/s | **4.762 s / 5,459.5 tok/s** |
+| Fill 55K TTFT / prefill | 5.834 s / 5,215.2 tok/s | **5.710 s / 5,327.8 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.661 s / 5,251.0 tok/s | **0.648 s / 5,361.9 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 0.735 s / 5,172.1 tok/s | **0.724 s / 5,245.7 tok/s** |
+| Suffix n8 decode tok/s | 150.0 / 227.0 | **149.2 / 223.7** |
+| 26K suffix profile total | 655.6 ms | **642.3 ms** (with profile env) |
+| `moe_g0` / `qsa_attn` (suffix profile) | 169.8 / 103.9 ms | **158.7 / 100.0 ms** |
+
+Validation:
+- Gate A edge parity (`nospec == dflash2 == hybrid`, lengths 65,67,100,128,156,333,16501 x16 on
+  `iq2s_abl`): **0-diff PASS** (`parity_after_split.log`, `parity_logs_after_split/`).
+- Long-output/large-context 1:1 parity: 3,072/3,072 tokens identical to PolyStrata
+  (`parity_long_after_split.log`, `tools/compare_long_parity.py` -> `ALL_1TO1: True`).
+- Suffix/fill output IDs unchanged: suffix `427 303 7189 25 198 285 2702 1373`, fill
+  `271 727 1817 36040 74830 11 3136 20759`.
+- Receipts: `fix2_pair.log`, `fix2.log` (in this directory),
+  `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp016).

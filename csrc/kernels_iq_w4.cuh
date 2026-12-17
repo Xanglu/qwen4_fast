@@ -2789,7 +2789,7 @@ __global__ void __launch_bounds__(128, 9) k_qsa_gqa8_prefill_i8_perm(
 // register/shared layout as k_qsa_gqa8_prefill_i8_perm). Bit-identical dequant
 // order to k_qsa_gqa8_f16tc_iq<3>; used for long-context prefill after per-layer
 // KV staging into VRAM.
-__global__ void __launch_bounds__(128, 9) k_qsa_gqa8_prefill_mixed_perm(
+__global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
     const __nv_bfloat16* __restrict__ Q,
     const int8_t* __restrict__ K_cache,
     const int8_t* __restrict__ V_cache,
@@ -2820,8 +2820,6 @@ __global__ void __launch_bounds__(128, 9) k_qsa_gqa8_prefill_mixed_perm(
     __shared__ float sS_part[4][16][8];
     __shared__ half  sP[8][24];
     __shared__ float s_alpha[8];
-    __shared__ float s_m[8];
-    __shared__ float s_l[8];
     __shared__ int   s_pos[16];
 
     uint32_t qreg[8];
@@ -2843,7 +2841,7 @@ __global__ void __launch_bounds__(128, 9) k_qsa_gqa8_prefill_mixed_perm(
             qreg[kk * 2 + 1] = *reinterpret_cast<const uint32_t*>(&h1);
         }
     }
-    if (tid < 8) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
+    float m_reg = -1e30f, l_reg = 0.0f;
     __syncthreads();
 
     float acc_o[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
@@ -2994,20 +2992,18 @@ __global__ void __launch_bounds__(128, 9) k_qsa_gqa8_prefill_mixed_perm(
             float mn = valid_k ? tot : -1e30f;
             #pragma unroll
             for (int off = 1; off < 16; off <<= 1) mn = fmaxf(mn, __shfl_xor_sync(0xFFFFFFFFu, mn, off));
-            float m_old = s_m[qh_t];
+            float m_old = m_reg;
             float m_new = fmaxf(m_old, mn);
-            float l_old = s_l[qh_t];
+            float l_old = l_reg;
             float alpha = (l_old > 0.0f) ? __expf(m_old - m_new) : 0.0f;
             float p = valid_k ? __expf(tot - m_new) : 0.0f;
             float psum = 0.0f;
             #pragma unroll
             for (int k = 0; k < 16; ++k) psum += __shfl_sync(0xFFFFFFFFu, p, k, 16);
             sP[qh_t][kk_t] = __float2half(p);
-            if (kk_t == 0) {
-                s_alpha[qh_t] = alpha;
-                s_m[qh_t] = m_new;
-                s_l[qh_t] = fmaf(l_old, alpha, psum);
-            }
+            m_reg = m_new;
+            l_reg = fmaf(l_old, alpha, psum);
+            if (kk_t == 0) s_alpha[qh_t] = alpha;
         }
         __syncthreads();
 
@@ -3043,10 +3039,13 @@ __global__ void __launch_bounds__(128, 9) k_qsa_gqa8_prefill_mixed_perm(
         part_O[((size_t)b * 16 + q0) * 256 + d1] = acc_o[im][2];
         part_O[((size_t)b * 16 + q1) * 256 + d1] = acc_o[im][3];
     }
-    if (tid < 8) {
-        size_t oi = (size_t)b * 16 + kh * 8 + tid;
-        part_m[oi] = s_m[tid];
-        part_l[oi] = s_l[tid];
+    {
+        int qh_t = tid >> 4, kk_t = tid & 15;
+        if (kk_t == 0) {
+            size_t oi = (size_t)b * 16 + kh * 8 + qh_t;
+            part_m[oi] = m_reg;
+            part_l[oi] = l_reg;
+        }
     }
 }
 
@@ -3543,8 +3542,10 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
     const block_q8_1* __restrict__ X_q8,        // [B, 8] (d_q8_256)
     const void* __restrict__ normed,            // [B, 8192] BF16 or FP16
     __nv_bfloat16* __restrict__ mixed_out,      // [B, 2048]
-    block_q8_1* __restrict__ mixed_q8,          // [B, 64] (nullable)
-    int active_B
+    block_q8_1* __restrict__ mixed_q8,          // [B, 64] (nullable, legacy layout)
+    int active_B,
+    int8_t* __restrict__ mixed_qs = nullptr,    // [B, 2048] split aligned layout
+    half2* __restrict__ mixed_ds = nullptr      // [B, 64]
 ) {
     int b_off = blockIdx.x * (BT * 8);
     if (b_off >= active_B) return;
@@ -3629,7 +3630,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
             float sum = (s_acc[0][wid][lane] + s_acc[1][wid][lane]) + (s_acc[2][wid][lane] + s_acc[3][wid][lane]);
             __nv_bfloat16 yb = __float2bfloat16(sum * 0.25f);
             mixed_out[(size_t)(b_off + lt) * HIDDEN_SIZE + qblk * 32 + lane] = yb;
-            if (mixed_q8 != nullptr) {
+            if (mixed_q8 != nullptr || mixed_qs != nullptr) {
                 float yf = __bfloat162float(yb);
                 float amax = warp_reduce_max(fabsf(yf));
                 float d = amax * (1.0f / 127.0f);
@@ -3637,9 +3638,14 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
                 int sum_q = q;
                 #pragma unroll
                 for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, o);
-                block_q8_1* dst = mixed_q8 + (size_t)(b_off + lt) * 64 + qblk;
-                dst->qs[lane] = (int8_t)q;
-                if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+                if (mixed_qs != nullptr) {
+                    mixed_qs[(size_t)(b_off + lt) * HIDDEN_SIZE + qblk * 32 + lane] = (int8_t)q;
+                    if (lane == 0) mixed_ds[(size_t)(b_off + lt) * 64 + qblk] = __floats2half2_rn(d, d * (float)sum_q);
+                } else {
+                    block_q8_1* dst = mixed_q8 + (size_t)(b_off + lt) * 64 + qblk;
+                    dst->qs[lane] = (int8_t)q;
+                    if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+                }
             }
         }
         if (bt + 1 < BT) __syncthreads();
@@ -3657,7 +3663,9 @@ __global__ void __launch_bounds__(256, 3) k_hc_up_mix_q8_persist(
     const void* __restrict__ normed,
     __nv_bfloat16* __restrict__ mixed_out,
     block_q8_1* __restrict__ mixed_q8,
-    int active_B
+    int active_B,
+    int8_t* __restrict__ mixed_qs = nullptr,
+    half2* __restrict__ mixed_ds = nullptr
 ) {
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     int gid = lane >> 2, gth = lane & 3;
@@ -3734,7 +3742,7 @@ __global__ void __launch_bounds__(256, 3) k_hc_up_mix_q8_persist(
                 float sum = (s_acc[0][wid][lane] + s_acc[1][wid][lane]) + (s_acc[2][wid][lane] + s_acc[3][wid][lane]);
                 __nv_bfloat16 yb = __float2bfloat16(sum * 0.25f);
                 mixed_out[(size_t)(b_off + lt) * HIDDEN_SIZE + qblk * 32 + lane] = yb;
-                if (mixed_q8 != nullptr) {
+                if (mixed_q8 != nullptr || mixed_qs != nullptr) {
                     float yf = __bfloat162float(yb);
                     float amax = warp_reduce_max(fabsf(yf));
                     float d = amax * (1.0f / 127.0f);
@@ -3742,9 +3750,14 @@ __global__ void __launch_bounds__(256, 3) k_hc_up_mix_q8_persist(
                     int sum_q = q;
                     #pragma unroll
                     for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, o);
-                    block_q8_1* dst = mixed_q8 + (size_t)(b_off + lt) * 64 + qblk;
-                    dst->qs[lane] = (int8_t)q;
-                    if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+                    if (mixed_qs != nullptr) {
+                        mixed_qs[(size_t)(b_off + lt) * HIDDEN_SIZE + qblk * 32 + lane] = (int8_t)q;
+                        if (lane == 0) mixed_ds[(size_t)(b_off + lt) * 64 + qblk] = __floats2half2_rn(d, d * (float)sum_q);
+                    } else {
+                        block_q8_1* dst = mixed_q8 + (size_t)(b_off + lt) * 64 + qblk;
+                        dst->qs[lane] = (int8_t)q;
+                        if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
+                    }
                 }
             }
             __syncthreads();
@@ -4171,8 +4184,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
     const int* __restrict__ tile_cnt,
     const int* __restrict__ n_tiles_ptr,
     const int* __restrict__ sorted_tok,
-    const block_q8_1* __restrict__ x_q8,
-    block_q8_1* __restrict__ inter_q8,
+    const int8_t* __restrict__ x_qs,
+    const half2* __restrict__ x_ds,
+    int8_t* __restrict__ inter_qs,
+    half2* __restrict__ inter_ds,
     size_t gu_row_bytes, size_t up_off
 ) {
     int tidx = blockIdx.x;
@@ -4193,7 +4208,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
     __shared__ int   sW[32][65];
     __shared__ float sSc0[32][9];
     __shared__ float sSc1[32][9];
-    __shared__ int   sXq[32][65];
+    __shared__ __align__(16) int sXq[32][68];
     __shared__ float sXd[32][9];
 
     int r0 = rt * 16 + gid, r1 = r0 + 8;
@@ -4210,14 +4225,15 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
         int off = u_sub8 * 8;
         if (u_row < lim) {
             int tok = sorted_tok[start + tok_base + u_row];
-            const block_q8_1* bx = x_q8 + (size_t)tok * 64 + kbx * 8 + u_sub8;
-            const int* q = reinterpret_cast<const int*>(bx->qs);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) sXq[u_row][off + j] = q[j];
-            sXd[u_row][u_sub8] = __low2float(bx->ds);
+            const uint4* src = reinterpret_cast<const uint4*>(x_qs + (size_t)tok * HIDDEN_SIZE + kbx * 256 + u_sub8 * 32);
+            uint4 q0 = src[0], q1 = src[1];
+            reinterpret_cast<uint4*>(&sXq[u_row][off])[0] = q0;
+            reinterpret_cast<uint4*>(&sXq[u_row][off])[1] = q1;
+            sXd[u_row][u_sub8] = __low2float(x_ds[(size_t)tok * 64 + kbx * 8 + u_sub8]);
         } else {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) sXq[u_row][off + j] = 0;
+            uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(&sXq[u_row][off])[0] = z;
+            reinterpret_cast<uint4*>(&sXq[u_row][off])[1] = z;
             sXd[u_row][u_sub8] = 0.0f;
         }
     };
@@ -4340,9 +4356,9 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
             int sq = q;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
-            block_q8_1* dst = inter_q8 + (size_t)(start + tok_base + t) * 16 + blk;
-            dst->qs[lane] = (int8_t)q;
-            if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sq);
+            int pos_i = start + tok_base + t;
+            inter_qs[(size_t)pos_i * MOE_INTER + blk * 32 + lane] = (int8_t)q;
+            if (lane == 0) inter_ds[(size_t)pos_i * 16 + blk] = __floats2half2_rn(d, d * (float)sq);
         }
     };
 
@@ -4363,7 +4379,8 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
     const int* __restrict__ sorted_tok,
     const int* __restrict__ sorted_slot,
     const float* __restrict__ topk_w,
-    const block_q8_1* __restrict__ inter_q8,
+    const int8_t* __restrict__ inter_qs,
+    const half2* __restrict__ inter_ds,
     float* __restrict__ moe_part8,
     size_t dn_row_bytes, size_t dn_off
 ) {
@@ -4383,7 +4400,7 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
     __shared__ int   sW[32][65];
     __shared__ float sSc0[32][9];
     __shared__ float sSc1[32][9];
-    __shared__ int   sXq[32][65];
+    __shared__ __align__(16) int sXq[32][68];
     __shared__ float sXd[32][9];
     int r0 = rt * 16 + gid, r1 = r0 + 8;
     int tb0 = bt_w * 16;
@@ -4396,14 +4413,16 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_wl(
     auto load_xq = [&](int tok_base, int lim, int kbx) {
         int off = u_sub8 * 8;
         if (u_row < lim) {
-            const block_q8_1* bx = inter_q8 + (size_t)(start + tok_base + u_row) * 16 + kbx * 8 + u_sub8;
-            const int* q = reinterpret_cast<const int*>(bx->qs);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) sXq[u_row][off + j] = q[j];
-            sXd[u_row][u_sub8] = __low2float(bx->ds);
+            size_t pos_i = (size_t)(start + tok_base + u_row);
+            const uint4* src = reinterpret_cast<const uint4*>(inter_qs + pos_i * MOE_INTER + kbx * 256 + u_sub8 * 32);
+            uint4 q0 = src[0], q1 = src[1];
+            reinterpret_cast<uint4*>(&sXq[u_row][off])[0] = q0;
+            reinterpret_cast<uint4*>(&sXq[u_row][off])[1] = q1;
+            sXd[u_row][u_sub8] = __low2float(inter_ds[pos_i * 16 + kbx * 8 + u_sub8]);
         } else {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) sXq[u_row][off + j] = 0;
+            uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(&sXq[u_row][off])[0] = z;
+            reinterpret_cast<uint4*>(&sXq[u_row][off])[1] = z;
             sXd[u_row][u_sub8] = 0.0f;
         }
     };
@@ -5012,27 +5031,34 @@ __global__ void __launch_bounds__(128) k_pf_gdn_wy_prep_iq(
                 }
             }
             __syncthreads();
-            const int r0 = wid * 16, r_lo = r0 + grp, r_hi = r0 + grp + 8;
             __nv_bfloat16* dst_base = (pass == 0) ? W_chunk : U_tilde;
+            // Balanced triangular application: each warp owns 2 column tiles and
+            // loops over all 4 row tiles (20 MMAs/warp instead of 8/16/24/32).
             #pragma unroll
-            for (int nc = 0; nc < 8; ++nc) {
+            for (int nc_i = 0; nc_i < 2; ++nc_i) {
+                int nc = wid * 2 + nc_i;
                 int d0 = nc * 8;
-                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
                 #pragma unroll
-                for (int ki = 0; ki < 4; ++ki) {
-                    int ko = ki * 16;
-                    if (ko > r0 + 15) break;
-                    uint32_t ta0 = wy_ld_h32<64>(sTbf, r_lo, ko + t4 * 2);
-                    uint32_t ta1 = wy_ld_h32<64>(sTbf, r_hi, ko + t4 * 2);
-                    uint32_t ta2 = wy_ld_h32<64>(sTbf, r_lo, ko + 8 + t4 * 2);
-                    uint32_t ta3 = wy_ld_h32<64>(sTbf, r_hi, ko + 8 + t4 * 2);
-                    uint32_t xb0 = wy_ld_h32<128>(sx, d0 + grp, ko + t4 * 2);
-                    uint32_t xb1 = wy_ld_h32<128>(sx, d0 + grp, ko + 8 + t4 * 2);
-                    mma_m16n8k16_bf16(a0, a1, a2, a3, ta0, ta1, ta2, ta3, xb0, xb1);
+                for (int rt = 0; rt < 4; ++rt) {
+                    int r0 = rt * 16;
+                    int r_lo = r0 + grp, r_hi = r0 + grp + 8;
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    #pragma unroll
+                    for (int ki = 0; ki < 4; ++ki) {
+                        if (ki > rt) break;
+                        int ko = ki * 16;
+                        uint32_t ta0 = wy_ld_h32<64>(sTbf, r_lo, ko + t4 * 2);
+                        uint32_t ta1 = wy_ld_h32<64>(sTbf, r_hi, ko + t4 * 2);
+                        uint32_t ta2 = wy_ld_h32<64>(sTbf, r_lo, ko + 8 + t4 * 2);
+                        uint32_t ta3 = wy_ld_h32<64>(sTbf, r_hi, ko + 8 + t4 * 2);
+                        uint32_t xb0 = wy_ld_h32<128>(sx, d0 + grp, ko + t4 * 2);
+                        uint32_t xb1 = wy_ld_h32<128>(sx, d0 + grp, ko + 8 + t4 * 2);
+                        mma_m16n8k16_bf16(a0, a1, a2, a3, ta0, ta1, ta2, ta3, xb0, xb1);
+                    }
+                    int col = dh * 64 + d0 + t4 * 2;
+                    *reinterpret_cast<__nv_bfloat162*>(dst_base + (head_tok_off + r_lo) * 128 + col) = __floats2bfloat162_rn(a0, a1);
+                    *reinterpret_cast<__nv_bfloat162*>(dst_base + (head_tok_off + r_hi) * 128 + col) = __floats2bfloat162_rn(a2, a3);
                 }
-                int col = dh * 64 + d0 + t4 * 2;
-                *reinterpret_cast<__nv_bfloat162*>(dst_base + (head_tok_off + r_lo) * 128 + col) = __floats2bfloat162_rn(a0, a1);
-                *reinterpret_cast<__nv_bfloat162*>(dst_base + (head_tok_off + r_hi) * 128 + col) = __floats2bfloat162_rn(a2, a3);
             }
             __syncthreads();
         }
