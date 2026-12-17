@@ -512,3 +512,37 @@ Validation:
   (`parity_long_after_opt7.log`, `ALL_1TO1: True`).
 - Fill/suffix IDs unchanged.
 - Receipts: `fix10_pair.log`, `fix10.log`; `experiments.tsv` (exp020).
+
+
+## Wave 8: softmax shared scratch + 32-bit KV indexing + MoE sXq pair layout (2026-12-17)
+
+1. **Attention softmax**: the 16-step sequential `psum` (needed for bit-exact `s_l`) now runs only
+   on the 2 `kk==0` lanes per warp via 4x `LDS.128` from a 512 B `sPf[8][16]` scratch, replacing
+   16 warp-wide `SHFL.IDX` + 16 `FADD`. To keep occupancy at 8 blocks/SM, `sS_part` moved from
+   `[4][16][10]` (2560 B) to a conflict-free XOR-swizzled `sSpr[4][16][8]` (2048 B), freeing
+   exactly the 512 B for `sPf` with identical total shared memory (11,360 B/block).
+2. **Attention K/V addressing**: 32-bit `kv` indices + hoisted row/scale base pointers and
+   `half2` K-scale pair loads; standalone 7.93 -> 7.32 ms/layer, hash `9758c08b23a3ce83` unchanged.
+3. **MoE stile4 activation staging**: `sXq[64][72]` stores each 32-byte K block as
+   `{i0,i4,i1,i5}/{i2,i6,i3,i7}` so each MMA lane's `b0,b1` is one `LDS.64` (`uint2`) instead of
+   two `LDS.32`; bank-conflict-free at stride 72. Bit-identical GU hashes across all quant types;
+   standalone GU/DN -2..5% (IQ2_XXS 2.221/1.246, IQ3_S 2.290/1.255, IQ2_S 2.921/1.548 ms).
+
+Final measurements (default flags, no profile):
+
+| Metric | exp020 (before) | exp021 (after) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.539 s / 5,728.0 tok/s | **4.500 s / 5,777.3 tok/s** |
+| Fill 55K TTFT / prefill | 5.352 s / 5,684.3 tok/s | **5.265 s / 5,778.9 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.607 s / 5,721.1 tok/s | **0.602 s / 5,771.3 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 0.674 s / 5,638.4 tok/s | **0.663 s / 5,727.7 tok/s** |
+| `qsa_attn` (26K suffix profile) | 89.4 ms | **81.1 ms** |
+| `moe_g0` (26K suffix profile) | 150.6 ms | **147.5 ms** |
+
+Validation:
+- Gate A edge parity (`nospec == dflash2 == hybrid`, 7 lengths x16 on `iq2s_abl`): **0-diff PASS**
+  (`parity_after_opt8.log`, `parity_logs_after_opt8/`).
+- Long-output 1:1 parity: 3,072/3,072 tokens identical to PolyStrata
+  (`parity_long_after_opt8.log`, `ALL_1TO1: True`).
+- Fill/suffix IDs unchanged.
+- Receipts: `fix13_pair.log`, `fix13.log`; `experiments.tsv` (exp021).

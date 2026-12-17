@@ -804,7 +804,7 @@ template<> struct stile_xds_t<GGML_TYPE_Q4_K> { using type = half2; };
 template<int GTYPE, int NG = 4, bool FULL = false, bool SGRID = false>
 __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
     const uint8_t* __restrict__ base, int st_idx, int lane, int gid, int gth, int tb0, int m,
-    const int sXq[64][68], const typename stile_xds_t<GTYPE>::type sXds[8][64],
+    const int sXq[64][72], const typename stile_xds_t<GTYPE>::type sXds[8][64],
     float c[NG][4]
 ) {
     extern __shared__ uint32_t s_grid_dyn[];
@@ -828,7 +828,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 if (tbase >= m) break;
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, (uint32_t)v0.x,(uint32_t)v1.x,(uint32_t)v0.y,(uint32_t)v1.y, b0,b1);
@@ -859,7 +859,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 if (tbase >= m) break;
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float2 ds0 = __half22float2(sXds[sub8][t0]), ds1 = __half22float2(sXds[sub8][t1]);
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
@@ -897,7 +897,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 if (tbase >= m) break;
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
@@ -935,7 +935,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 if constexpr (!FULL) { if (tbase >= m) break; }
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
@@ -979,7 +979,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 if (tbase >= m) break;
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
                 mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
@@ -1023,7 +1023,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 if (tbase >= m) break;
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
                 mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
@@ -1062,7 +1062,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 if (tbase >= m) break;
 
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
@@ -1087,7 +1087,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 const int tbase = tb0 + 8 * g;
                 if (tbase >= m) break;
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0;
                 mma_m16n8k32_s8(id0,id1,id2,id3, a0,a1,a2,a3, b0,b1);
@@ -1110,7 +1110,7 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 const int tbase = tb0 + 8 * g;
                 if (tbase >= m) break;
                 int tg = tbase + gid, t0 = tbase + 2*gth, t1 = t0 + 1;
-                uint32_t b0 = (uint32_t)sXq[tg][soff + gth], b1 = (uint32_t)sXq[tg][soff + gth + 4];
+                uint2 bb = *reinterpret_cast<const uint2*>(&sXq[tg][soff + 2*gth]); uint32_t b0 = bb.x, b1 = bb.y;
                 float dx0 = sXds[sub8][t0], dx1 = sXds[sub8][t1];
                 int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
                 mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
@@ -1554,7 +1554,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
     int mat  = lwid >> 1;    // 0=gate, 1=up
     int blk  = blk_pair * 2 + sub;
 
-    __shared__ __align__(16) int sXq[64][68];
+    __shared__ __align__(16) int sXq[64][72];
     using XdsT = typename stile_xds_t<GTYPE>::type;
     __shared__ __align__(16) XdsT sXds[8][64];
 
@@ -1582,8 +1582,8 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
                     int tok = sorted_tok[start + t];
                     const uint4* src = reinterpret_cast<const uint4*>(x_qs + (size_t)tok * HIDDEN_SIZE + kbx * 256 + s8 * 32);
                     uint4 q0 = src[0], q1 = src[1];
-                    reinterpret_cast<uint4*>(&sXq[t][off])[0] = q0;
-                    reinterpret_cast<uint4*>(&sXq[t][off])[1] = q1;
+                    reinterpret_cast<uint4*>(&sXq[t][off])[0] = make_uint4(q0.x, q1.x, q0.y, q1.y);
+                    reinterpret_cast<uint4*>(&sXq[t][off])[1] = make_uint4(q0.z, q1.z, q0.w, q1.w);
                     half2 ds = x_ds[(size_t)tok * 64 + kbx * 8 + s8];
                     if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = ds;
                     else sXds[s8][t] = __low2float(ds);
@@ -1686,7 +1686,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_down_s8tc_pf_stile4(
     int rt   = lwid;         // 4x16 row quarters => 64 output rows per sub-block
     int blk  = blockIdx.x * 2 + sub;
 
-    __shared__ __align__(16) int sXq[64][68];
+    __shared__ __align__(16) int sXq[64][72];
     using XdsT = typename stile_xds_t<GTYPE>::type;
     __shared__ __align__(16) XdsT sXds[8][64];
 
@@ -1712,8 +1712,8 @@ __global__ void __launch_bounds__(256, 3) k_moe_down_s8tc_pf_stile4(
                     size_t pos_i = (size_t)(start + t);
                     const uint4* src = reinterpret_cast<const uint4*>(inter_qs + pos_i * MOE_INTER + kbx * 256 + s8 * 32);
                     uint4 q0 = src[0], q1 = src[1];
-                    reinterpret_cast<uint4*>(&sXq[t][off])[0] = q0;
-                    reinterpret_cast<uint4*>(&sXq[t][off])[1] = q1;
+                    reinterpret_cast<uint4*>(&sXq[t][off])[0] = make_uint4(q0.x, q1.x, q0.y, q1.y);
+                    reinterpret_cast<uint4*>(&sXq[t][off])[1] = make_uint4(q0.z, q1.z, q0.w, q1.w);
                     half2 ds = inter_ds[pos_i * 16 + kbx * 8 + s8];
                     if constexpr (GTYPE == GGML_TYPE_Q4_K) sXds[s8][t] = ds;
                     else sXds[s8][t] = __low2float(ds);
