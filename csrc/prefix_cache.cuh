@@ -249,9 +249,10 @@ struct HybridPrefixCacheT {
         __nv_bfloat16* const* d_df_k_cache,
         __nv_bfloat16* const* d_df_v_cache,
         bool has_dflash,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool allow_unaligned = false
     ) {
-        if (!enabled || pos <= 0 || (pos & 63) != 0) return;
+        if (!enabled || pos <= 0 || (!allow_unaligned && (pos & 63) != 0)) return;
         int idx = choose_victim_slot(pos);
         Slot& s = slots[idx];
         s.pos = pos;

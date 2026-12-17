@@ -259,3 +259,45 @@ this optimization; PolyStrata itself was not changed, and the 3,072-token 1:1 pa
 confirms our outputs still match PolyStrata's saved greedy token streams. Our engine is now 5.10K/5.09K
 tok/s on the fresh suffix (>5000 tok/s target) and 5.33K/5.20K tok/s on fill, while keeping 255 tok/s
 long-output decode and exact token parity.
+
+## Wave 2: async prefill VRAM-cache adapt DMA + optional exact-end prefix checkpoints (2026-12-16 night)
+
+Further optimization after exp013 (suffix 5.10K/5.09K tok/s, profile 655.6 ms):
+
+1. **Async prefill adapt swaps (`QWEN4_PREFILL_ADAPT_ASYNC=1`, default on):** `maybe_adapt_vram_cache`
+   now issues the per-layer-bucket host->VRAM expert swap copies back-to-back on `stream_adapt` with
+   per-bucket completion flags (routers already wait on those flags), instead of a synchronous 384-expert
+   copy on the compute stream at the end of every prefill. This removed the ~13 ms `sync` stall from
+   prefill TTFT while keeping the same 384 promoted hot experts before decode. Added `adapt_async_busy`
+   tracking and `cudaStreamSynchronize(stream_adapt)` at the start of the next prefill / `reset_state` /
+   next adapt call for safety.
+2. **Optional exact-end prefix checkpoint (`QWEN4_PREFIX_CKPT_END=1`, enabled in
+   `start_server_iq2s_abl.ps1`):** saves a hybrid prefix-cache slot at the exact prompt end (arbitrary
+   64/4 alignment allowed via `allow_unaligned`), so the next multi-turn request restores the full previous
+   prompt instead of only the previous `pf_chunk` boundary. In the 2-turn shape this reuses 26,000/55,000
+   tokens and prefills only 2,048 fresh tokens. Default remains off for the benchmark/parity shape so the
+   existing 1:1 long-output parity and >5K fresh prefill metric stay unchanged.
+
+Final measurements with default flags (no profile, async adapt on):
+
+| Metric | exp013 (before) | exp014 (async adapt) | exp015 (+end checkpoint, server) |
+|---|---:|---:|---:|
+| Fill 26K TTFT / prefill | 4.880 s / 5,327.6 tok/s | **4.870 s / 5,339.0 tok/s** | 4.878 s / 5,329.7 tok/s |
+| Fill 55K TTFT / prefill | 5.850 s / 5,200.8 tok/s | **5.834 s / 5,215.2 tok/s** | 5.727 s / 5,063.6 tok/s |
+| Suffix 26K TTFT / fresh prefill | 0.681 s / 5,100.4 tok/s | **0.661 s / 5,251.0 tok/s** | **0.479 s** / 4,275.0 tok/s (2,048 fresh) |
+| Suffix 55K TTFT / fresh prefill | 0.747 s / 5,089.8 tok/s | **0.735 s / 5,172.1 tok/s** | **0.485 s** / 4,220.0 tok/s (2,048 fresh) |
+| Suffix decode (max-new 128 @26K) | 255.0 tok/s | **240.8 tok/s** (suffix 5,212.5 tok/s) | **255.5 tok/s** (TTFT 0.476 s, suffix 4,302.2 tok/s) |
+
+Validation:
+- Gate A edge parity (`nospec == dflash2 == hybrid`, lengths 65,67,100,128,156,333,16501 x16):
+  **0-diff PASS** on the async-adapt build (`parity_after_async.log`, `parity_logs_after_async/`).
+- Benchmark output IDs unchanged: suffix `427 303 7189 25 198 285 2702 1373`, fill
+  `271 727 1817 36040 74830 11 3136 20759`; max-new-128 first-16 suffix IDs unchanged.
+- Non-4-aligned end-checkpoint test: prefix length 26,003 reuses 26,003 tokens (arbitrary pos), suffix TTFT 0.479 s vs 0.667 s default, identical first-16 suffix IDs (`unalign_1.log` vs `unalign_0.log`).
+- Long-output/large-context 1:1 parity re-verified on the final async-adapt build: 3,072/3,072 tokens identical to PolyStrata saved streams (`parity_long_after_async.log`, `ALL_1TO1: True`).
+- Note: exact-end checkpoint makes the fresh chunk 2,048 tokens instead of 3,472, so fixed per-request
+  PCIe cold-expert prefetch/adapt cost is amortized over fewer tokens (fresh tok/s 4.22-4.28K) while
+  wall TTFT drops from 0.66-0.74 s to **0.48 s**; the default engine flags keep 5.17-5.25K fresh tok/s.
+- Receipts: `final2_pair.log`, `final2_n128_26k.log`, `final2_endckpt_pair.log`,
+  `final2_endckpt_n128.log`, `parity_after_async.log` (in this directory),
+  `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp014-exp015).

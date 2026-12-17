@@ -737,6 +737,7 @@ struct Qwen4IQEngine {
     cudaEvent_t  ev_stage_fork = nullptr;
     cudaEvent_t  ev_stage_join = nullptr;
     bool         adapt_dma_pending = false;
+    bool         adapt_async_busy = false;
     uint32_t*    h_pf_prep_flag = nullptr;
     uint32_t*    d_pf_prep_flag = nullptr;
     int*         d_pf_exp_off_mapped = nullptr;
@@ -3208,8 +3209,9 @@ struct Qwen4IQEngine {
     // Wave 10.5: Zero-Thrash, Async-Overlapped Adaptive Dynamic VRAM Expert Cache Swapper!
     void maybe_adapt_vram_cache(int max_swaps, float decay, bool from_prefill, bool async_copy = false) {
         if (!hybrid_offload || vram_experts <= 0) return;
-        if (async_copy) {
+        if (adapt_async_busy) {
             CUDA_CHECK(cudaStreamSynchronize(stream_adapt));
+            adapt_async_busy = false;
         }
         if (adapt_dma_pending) {
             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -3342,7 +3344,8 @@ struct Qwen4IQEngine {
                     bool any = false;
                     for (const auto& op : ops) if (op.layer / abl == b) { any = true; break; }
                     if (!any) continue;
-                    if (b > 0) k_adapt_wait_progress_iq<<<1, 1, 0, stream_adapt>>>(d_adapt_progress, b - 1, (int)seq);
+                    // Issue bucket copies back-to-back on stream_adapt; routers wait on
+                    // the per-bucket flag before touching a layer's swapped slots.
                     for (const auto& op : ops) {
                         if (op.layer / abl != b) continue;
                         CUDA_CHECK(cudaMemcpyAsync(op.vptr, h_exp_host_ptrs[op.c_idx], op.bsz, cudaMemcpyHostToDevice, stream_adapt));
@@ -3350,6 +3353,7 @@ struct Qwen4IQEngine {
                     k_adapt_set_flag_iq<<<1, 1, 0, stream_adapt>>>(d_adapt_flags, b, (int)seq);
                 }
                 adapt_dma_pending = false;
+                adapt_async_busy = true;
             } else {
                 for (const auto& op : ops) {
                     CUDA_CHECK(cudaMemcpyAsync(op.vptr, h_exp_host_ptrs[op.c_idx], op.bsz, cudaMemcpyHostToDevice, stream));
@@ -3367,6 +3371,10 @@ struct Qwen4IQEngine {
     }
 
     void reset_state() {
+        if (adapt_async_busy) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_adapt));
+            adapt_async_busy = false;
+        }
         if (adapt_dma_pending) {
             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
             adapt_dma_pending = false;
@@ -5301,6 +5309,10 @@ struct Qwen4IQEngine {
                     const q4_sample::TokenTracker* tracker = nullptr) {
         const bool pft_on = std::getenv("QWEN4_PREFILL_TIMING") != nullptr;
         const double pft0 = pft_on ? now_sec() : 0.0;
+        if (adapt_async_busy) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_adapt));
+            adapt_async_busy = false;
+        }
         ensure_prefill_scratch();
         const double pft_scratch = pft_on ? now_sec() : 0.0;
         int N = (int)ids.size();
@@ -5361,10 +5373,19 @@ struct Qwen4IQEngine {
         }
         // PR #8/#6: checkpoint at the last boundary this loop reaches anyway, so chunk boundaries stay
         // identical with cache on/off and on resume; DFlash window is anchored to it for independence from N.
+        // Optional QWEN4_PREFIX_CKPT_END=1 saves at the exact prompt end (arbitrary alignment) so the next
+        // agent turn reuses the full previous prompt instead of only the previous pf_chunk boundary.
         if (d_kv_tags != nullptr) {
             CUDA_CHECK(cudaMemsetAsync(d_kv_tags, 0xFF, (size_t)NUM_QSA_LAYERS * kv_pool_slots * sizeof(int32_t), stream));
         }
-        int ckpt_target = prefix_cache.enabled ? (((N - 1) / pf_chunk) * pf_chunk) : 0;
+        static const bool ckpt_end = []() {
+            const char* e = std::getenv("QWEN4_PREFIX_CKPT_END");
+            return e && e[0] != '0';
+        }();
+        const int base_ckpt_target = ((N - 1) / pf_chunk) * pf_chunk;
+        int ckpt_target = prefix_cache.enabled
+            ? ((ckpt_end && N > 64) ? N : base_ckpt_target)
+            : 0;
         int df_win_start = std::max(0, (prefix_cache.enabled ? ckpt_target : N) - DF_SLIDING_WIN);
         const double pft_setup = pft_on ? now_sec() : 0.0;
         std::future<std::string> next_ple;
@@ -5431,7 +5452,7 @@ struct Qwen4IQEngine {
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
                 prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
-                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream);
+                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream, ckpt_end);
             }
         }
         pf_last_prefilled = (uint64_t)(N - start_pos);
@@ -5469,7 +5490,21 @@ struct Qwen4IQEngine {
                 const char* e = std::getenv("QWEN4_PREFILL_ADAPT_DECAY");
                 return e ? std::stof(e) : 0.60f;
             }();
-            if (pf_adapt_swaps > 0) maybe_adapt_vram_cache(pf_adapt_swaps, pf_adapt_decay, true, false);
+            static const bool pf_adapt_async_env = []() {
+                const char* e = std::getenv("QWEN4_PREFILL_ADAPT_ASYNC");
+                return !(e && e[0] == '0');
+            }();
+            bool all_layers_hybrid_router = (d_exp_hist == nullptr);
+            if (all_layers_hybrid_router) {
+                for (int l = 0; l < NUM_LAYERS && all_layers_hybrid_router; ++l) {
+                    const auto& lw = layers[l];
+                    const bool gu_ok = gtype_supports_moe_stile(lw.gu_type) || gtype_supports_moe_s8tc(lw.gu_type);
+                    const bool dn_ok = gtype_supports_moe_stile(lw.dn_type) || gtype_supports_moe_s8tc(lw.dn_type);
+                    if (!gu_ok || !dn_ok) all_layers_hybrid_router = false;
+                }
+            }
+            const bool pf_adapt_async = pf_adapt_async_env && all_layers_hybrid_router;
+            if (pf_adapt_swaps > 0) maybe_adapt_vram_cache(pf_adapt_swaps, pf_adapt_decay, true, pf_adapt_async);
         }
         const double pft_adapt = pft_on ? now_sec() : 0.0;
         // Reclaim the large prefill scratch slab for decode; graphs use dec_scratch.
