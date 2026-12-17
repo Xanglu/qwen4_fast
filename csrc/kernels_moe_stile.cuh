@@ -1215,12 +1215,10 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_stile(
                 float g = s_g[0][wid][lane] + s_g[1][wid][lane];
                 float u = s_u[0][wid][lane] + s_u[1][wid][lane];
                 float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
-                float amax = warp_reduce_max(fabsf(v));
+                float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
                 float d = amax * (1.0f / 127.0f);
                 int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
-                int sum_q = q;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+                int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
                 block_q8_1* dst = inter_q8 + (size_t)(start + chunk + wid) * 16 + blk;
                 dst->qs[lane] = (int8_t)q;
                 if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -1418,12 +1416,10 @@ __global__ void __launch_bounds__(256, 2) k_moe_gu_silu_s8tc_pf_stile(
             float g = s_rg[t * 32 + lane];
             float u = s_ru[t * 32 + lane];
             float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
-            float amax = warp_reduce_max(fabsf(v));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
             float d = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
-            int sq = q;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+            int sq = __reduce_add_sync(0xFFFFFFFFu, q);
             block_q8_1* dst = inter_q8 + (size_t)(start + t) * 16 + blk;
             dst->qs[lane] = (int8_t)q;
             if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sq);
@@ -1639,12 +1635,10 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
                 float g = s_rg[tl * 32 + lane];
                 float u = s_ru[tl * 32 + lane];
                 float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
-                float amax = warp_reduce_max(fabsf(v));
+                float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
                 float d = amax * (1.0f / 127.0f);
                 int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
-                int sq = q;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+                int sq = __reduce_add_sync(0xFFFFFFFFu, q);
                 int pos_i = start + t;
                 inter_qs[(size_t)pos_i * MOE_INTER + blk * 32 + lane] = (int8_t)q;
                 if (lane == 0) inter_ds[(size_t)pos_i * 16 + blk] = __floats2half2_rn(d, d * (float)sq);
@@ -1894,12 +1888,10 @@ __global__ void __launch_bounds__(128, 4) k_moe_gu_silu_s8tc_stile_iq3s_r2(
                 float g = s_g[0][tq][lane] + s_g[1][tq][lane];
                 float u = s_u[0][tq][lane] + s_u[1][tq][lane];
                 float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
-                float amax = warp_reduce_max(fabsf(v));
+                float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
                 float d = amax * (1.0f / 127.0f);
                 int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
-                int sum_q = q;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+                int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
                 block_q8_1* dst = inter_q8 + (size_t)(start + chunk + tq) * 16 + blk;
                 dst->qs[lane] = (int8_t)q;
                 if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -2020,12 +2012,10 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_stile_iq3s_hot(
                 float g = s_g[0][wid][lane] + s_g[1][wid][lane];
                 float u = s_u[0][wid][lane] + s_u[1][wid][lane];
                 float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
-                float amax = warp_reduce_max(fabsf(v));
+                float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
                 float d = amax * (1.0f / 127.0f);
                 int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
-                int sum_q = q;
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+                int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
                 block_q8_1* dst = inter_q8 + (size_t)(start + chunk + wid) * 16 + blk;
                 dst->qs[lane] = (int8_t)q;
                 if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);

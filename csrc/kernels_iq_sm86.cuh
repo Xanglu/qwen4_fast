@@ -128,7 +128,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
-    asm volatile(
+    asm(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
@@ -141,7 +141,7 @@ __device__ __forceinline__ void mma_m16n8k16_s8(
     uint32_t a0, uint32_t a1,
     uint32_t b0
 ) {
-    asm volatile(
+    asm(
         "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
         : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
@@ -385,12 +385,10 @@ __global__ void __launch_bounds__(256) k_shared_gu_silu_q8_t1(
 
     if (wid == 0) {
         float v = s_act[lane];
-        float amax = warp_reduce_max(fabsf(v));
+        float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
         float d = amax * (1.0f / 127.0f);
         int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-        int sum_q = q;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
         block_q8_1* dst = out_q8 + blk;
         dst->qs[lane] = (int8_t)q;
         if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -777,7 +775,7 @@ __device__ __forceinline__ void mma_m16n8k16_f16(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
-    asm volatile(
+    asm(
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
@@ -1022,13 +1020,11 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_t1(
 
     if (wid == 0) {
         float v = s_act[lane];
-        float amax = warp_reduce_max(fabsf(v));
+        float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
         float d = amax * (1.0f / 127.0f);
         int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
         q = max(-127, min(127, q));
-        int sum_q = q;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
         block_q8_1* dst = inter_q8 + k * 16 + blk;
         dst->qs[lane] = (int8_t)q;
         if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -1212,13 +1208,11 @@ __global__ void __launch_bounds__(128) k_moe_gu_silu_q8_grouped(
 
         for (int t = wid; t < m; t += 4) {
             float v = s_act[t][lane];
-            float amax = warp_reduce_max(fabsf(v));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
             float d = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
             q = max(-127, min(127, q));
-            int sum_q = q;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+            int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
             block_q8_1* dst = inter_q8 + (size_t)(start + chunk + t) * 16 + blk;
             dst->qs[lane] = (int8_t)q;
             if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -1324,12 +1318,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_pf(
 
         if (wid < m) {
             float v = s_act[wid][lane];
-            float amax = warp_reduce_max(fabsf(v));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
             float d = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * __fdiv_rn(127.0f, amax)))) : 0;
-            int sum_q = q;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+            int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
             block_q8_1* dst = inter_q8 + (size_t)(start + chunk + wid) * 16 + blk;
             dst->qs[lane] = (int8_t)q;
             if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -1573,13 +1565,11 @@ __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj(
         // 1 warp = 32 elements = 1 block_q8_1!
         int lane = tid & 31;
         int blk  = tid >> 5;
-        float amax = warp_reduce_max(fabsf(v));
+        float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
         float d = amax * (1.0f / 127.0f);
         int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
         q = max(-127, min(127, q));
-        int sum_q = q;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
         block_q8_1* dst = down_q8 + (size_t)b * 8 + blk;
         dst->qs[lane] = (int8_t)q;
         if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -1609,12 +1599,10 @@ __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj_half(
         v = __bfloat162float(vb);
         int lane = tid & 31;
         int blk  = tid >> 5;
-        float amax = warp_reduce_max(fabsf(v));
+        float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
         float d = amax * (1.0f / 127.0f);
         int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-        int sum_q = q;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
         block_q8_1* dst = down_q8 + (size_t)b * 8 + blk;
         dst->qs[lane] = (int8_t)q;
         if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -2194,13 +2182,11 @@ __global__ void __launch_bounds__(32) k_swiglu_512_to_q8(
     if (out_bf16 != nullptr) out_bf16[(size_t)b * 512 + idx] = vb;
     if (out_q8 != nullptr) {
         float v = __bfloat162float(vb);
-        float amax = warp_reduce_max(fabsf(v));
+        float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
         float d = amax * (1.0f / 127.0f);
         int q = (amax > 0.0f) ? __float2int_rn(v * (127.0f / amax)) : 0;
         q = max(-127, min(127, q));
-        int sum_q = q;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
         block_q8_1* dst = out_q8 + (size_t)b * 16 + blk;
         dst->qs[lane] = (int8_t)q;
         if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -2685,16 +2671,16 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(kc)[base_k * 256 + d] = __float2bfloat16(x);
         } else if ((kv_mode == 1) || (kv_prefix_i8 && !kv_hi)) {
-            float amax = warp_reduce_max(fabsf(x));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(x))));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
-            reinterpret_cast<int8_t*>(kc)[base_k * 256 + d] = (int8_t)q;
+            reinterpret_cast<int8_t*>(kc)[base_k * 256 + d] = (int8_t)(q + 128);
             if ((d & 31) == 0) ks[base_k * 8 + (d >> 5)] = __float2half(sc);
             if (k_cache_perm != nullptr && !kv_hi) {
                 int blk = (d >> 5) << 5, local = d & 15, half16 = (d >> 4) & 1;
                 int gth = (local & 7) >> 1, sub = ((local >> 3) << 1) | (local & 1);
                 int pd = blk + gth * 8 + half16 * 4 + sub;
-                k_cache_perm[base_k * 256 + pd] = (int8_t)q;
+                k_cache_perm[base_k * 256 + pd] = (int8_t)(q + 128);
             }
             if (kv_prefix_i8 && !kv_hi && store_pos + 8 >= kv_vram_cap) {
                 // Near the prefix boundary also keep the int4 host copy current for commits.
@@ -2707,7 +2693,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 if ((d & 31) == 0) k_scales_hi[base_k * 8 + (d >> 5)] = __float2half(sc4);
             }
         } else {
-            float amax = warp_reduce_max(fabsf(x));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(x))));
             float sc = amax * (1.0f / 7.0f);
             int q = (amax > 0.0f) ? max(-7, min(7, __float2int_rn(x * (7.0f / amax)))) : 0;
             int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
@@ -2724,10 +2710,10 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
         if (kv_mode == 0) {
             reinterpret_cast<__nv_bfloat16*>(vc)[base_v * 256 + d] = __float2bfloat16(x);
         } else if ((kv_mode == 1) || (kv_prefix_i8 && !kv_hi)) {
-            float amax = warp_reduce_max(fabsf(x));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(x))));
             float sc = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(x * (127.0f / amax)))) : 0;
-            reinterpret_cast<int8_t*>(vc)[base_v * 256 + d] = (int8_t)q;
+            reinterpret_cast<int8_t*>(vc)[base_v * 256 + d] = (int8_t)(q + 128);
             if ((d & 31) == 0) vs[base_v * 8 + (d >> 5)] = __float2half(sc);
             if (kv_prefix_i8 && !kv_hi && store_pos + 8 >= kv_vram_cap) {
                 float sc4 = amax * (1.0f / 7.0f);
@@ -2739,7 +2725,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
                 if ((d & 31) == 0) v_scales_hi[base_v * 8 + (d >> 5)] = __float2half(sc4);
             }
         } else {
-            float amax = warp_reduce_max(fabsf(x));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(x))));
             float sc = amax * (1.0f / 7.0f);
             int q = (amax > 0.0f) ? max(-7, min(7, __float2int_rn(x * (7.0f / amax)))) : 0;
             int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 1);
@@ -2773,7 +2759,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             rope_sincos_f64((double)pos * c_rope_inv_freq_64[pair], sn, cs);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
-        float wm = warp_reduce_max(fabsf(x));
+        float wm = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(x))));
         if (d < 128 && (d & 31) == 0) sm[d >> 5] = wm;
         __syncthreads();
         if (d < 128) {
@@ -2829,7 +2815,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             rope_sincos_f64((double)pos0 * c_rope_inv_freq_64[pair], sn, cs);
             x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
         }
-        float wm = warp_reduce_max(fabsf(x));
+        float wm = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(x))));
         if (d < 128 && (d & 31) == 0) sm[d >> 5] = wm;
         __syncthreads();
         if (d < 128) {
@@ -2919,8 +2905,8 @@ __global__ void __launch_bounds__(256) k_qsa_kv_compact_commit_iq(
                     float ksc = kam * (1.0f / 127.0f), vsc = vam * (1.0f / 127.0f);
                     int kqi = (kam > 0.0f) ? max(-127, min(127, __float2int_rn(kx * (127.0f / kam)))) : 0;
                     int vqi = (vam > 0.0f) ? max(-127, min(127, __float2int_rn(vx * (127.0f / vam)))) : 0;
-                    reinterpret_cast<int8_t*>(k_caches[qi])[d_row * 256 + d] = (int8_t)kqi;
-                    reinterpret_cast<int8_t*>(v_caches[qi])[d_row * 256 + d] = (int8_t)vqi;
+                    reinterpret_cast<int8_t*>(k_caches[qi])[d_row * 256 + d] = (int8_t)(kqi + 128);
+                    reinterpret_cast<int8_t*>(v_caches[qi])[d_row * 256 + d] = (int8_t)(vqi + 128);
                     if ((d & 31) == 0) {
                         k_scales[qi][d_row * 8 + blk32] = __float2half(ksc);
                         v_scales[qi][d_row * 8 + blk32] = __float2half(vsc);
@@ -3023,7 +3009,7 @@ __global__ void __launch_bounds__(128) k_qsa_idx_commit_tree_iq(
                 rope_sincos_f64((double)pos0 * c_rope_inv_freq_64[pair], sn, cs);
                 x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
             }
-            float wm = warp_reduce_max(fabsf(x));
+            float wm = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(x))));
             if ((d & 31) == 0) sm[d >> 5] = wm;
             __syncthreads();
             float amax = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
@@ -3196,12 +3182,12 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_gqa8_iq(
                 float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
                 uint2 ku = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(K_cache) + kv_base * 256)[lane];
                 uint2 vu = reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(V_cache) + kv_base * 256)[lane];
-                const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
-                const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
+                const uint8_t* kp = reinterpret_cast<const uint8_t*>(&ku);
+                const uint8_t* vp = reinterpret_cast<const uint8_t*>(&vu);
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    kf[j] = (float)kp[j] * ksc;
-                    vf[j] = (float)vp[j] * vsc;
+                    kf[j] = (float)((int)kp[j] - 128) * ksc;
+                    vf[j] = (float)((int)vp[j] - 128) * vsc;
                 }
             } else {
                 float ksc = __half2float(K_scales[kv_base * 8 + blk32]);
@@ -3323,8 +3309,8 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage1_iq(
         } else if constexpr (KV_MODE == 1) {
             float ksc = __half2float(K_scales[kv_base * 8 + blk32]);
             float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
-            kv = (float)reinterpret_cast<const int8_t*>(K_cache)[kv_base * 256 + d] * ksc;
-            vv = (float)reinterpret_cast<const int8_t*>(V_cache)[kv_base * 256 + d] * vsc;
+            kv = (float)((int)reinterpret_cast<const uint8_t*>(K_cache)[kv_base * 256 + d] - 128) * ksc;
+            vv = (float)((int)reinterpret_cast<const uint8_t*>(V_cache)[kv_base * 256 + d] - 128) * vsc;
         } else {
             float ksc = __half2float(K_scales[kv_base * 8 + blk32]);
             float vsc = __half2float(V_scales[kv_base * 8 + blk32]);
@@ -3420,12 +3406,10 @@ __global__ void __launch_bounds__(256) k_qsa_splitkv_stage2_gate_q8(
 
     if (out_q8 != nullptr) {
         float v = __bfloat162float(vb);
-        float amax = warp_reduce_max(fabsf(v));
+        float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
         float sc = amax * (1.0f / 127.0f);
         int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-        int sum_q = q;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
         block_q8_1* dst = out_q8 + ((size_t)b * 16 + qh) * 8 + (d >> 5);
         dst->qs[d & 31] = (int8_t)q;
         if ((d & 31) == 0) dst->ds = __floats2half2_rn(sc, sc * (float)sum_q);
@@ -3684,12 +3668,10 @@ __global__ void __launch_bounds__(128) k_gdn_norm_gate_q8(
 
     if (out_q8 != nullptr) {
         float v = __bfloat162float(vb);
-        float amax = warp_reduce_max(fabsf(v));
+        float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
         float sc = amax * (1.0f / 127.0f);
         int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-        int sum_q = q;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+        int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
         block_q8_1* dst = out_q8 + ((size_t)b * 32 + hv) * 4 + (d >> 5);
         dst->qs[d & 31] = (int8_t)q;
         if ((d & 31) == 0) dst->ds = __floats2half2_rn(sc, sc * (float)sum_q);
@@ -4241,12 +4223,10 @@ __global__ void __launch_bounds__(32) k_df_swiglu_6144_q8(
     float g = __bfloat162float(gu[(size_t)b * 12288 + idx]);
     float u = __bfloat162float(gu[(size_t)b * 12288 + 6144 + idx]);
     float v = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
-    float amax = warp_reduce_max(fabsf(v));
+    float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
     float sc = amax * (1.0f / 127.0f);
     int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-    int sum_q = q;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+    int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
     block_q8_1* dst = out_q8 + (size_t)b * 192 + blk;
     dst->qs[lane] = (int8_t)q;
     if (lane == 0) dst->ds = __floats2half2_rn(sc, sc * (float)sum_q);

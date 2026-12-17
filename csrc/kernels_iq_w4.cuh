@@ -1528,12 +1528,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_q8_grouped_v2(
 
         if (wid < m) {
             float v = s_act[wid][lane];
-            float amax = warp_reduce_max(fabsf(v));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
             float d = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-            int sum_q = q;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
+            int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
             block_q8_1* dst = inter_q8 + (size_t)(start + chunk + wid) * 16 + blk;
             dst->qs[lane] = (int8_t)q;
             if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -1993,12 +1991,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_v2(
             float g = s_rg[(0*32+t)*32+lane] + s_rg[(1*32+t)*32+lane];
             float u = s_ru[(0*32+t)*32+lane] + s_ru[(1*32+t)*32+lane];
             float v = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
-            float amax = warp_reduce_max(fabsf(v));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
             float d = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-            int sq = q;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+            int sq = __reduce_add_sync(0xFFFFFFFFu, q);
             block_q8_1* dst = inter_q8 + (size_t)(start + chunk + t) * 16 + blk;
             dst->qs[lane] = (int8_t)q;
             if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sq);
@@ -2150,12 +2146,12 @@ __global__ void __launch_bounds__(256) k_moe_down_s8tc_pf_v2(
 // ============================================================================
 // FP16 has unit spacing at 1024: pack (1024 + (byte ^ 128)) and subtract 1152.
 __device__ __forceinline__ void qsa_i8x4_to_half2(uint32_t codes, half2& lo, half2& hi) {
-    const uint32_t biased = codes ^ 0x80808080u;
-    const uint32_t p0 = __byte_perm(biased, 0x64646464u, 0x4140);
-    const uint32_t p1 = __byte_perm(biased, 0x64646464u, 0x4342);
+    // INT8 KV cache is stored pre-biased (byte = q + 128), so no XOR is needed.
+    const uint32_t p0 = __byte_perm(codes, 0x64646464u, 0x4140);
+    const uint32_t p1 = __byte_perm(codes, 0x64646464u, 0x4342);
     const half2 bias = __float2half2_rn(1152.0f);
-    lo = __hsub2(__half2_raw{(uint16_t)p0, (uint16_t)(p0 >> 16)}, bias);
-    hi = __hsub2(__half2_raw{(uint16_t)p1, (uint16_t)(p1 >> 16)}, bias);
+    lo = __hsub2(*reinterpret_cast<const half2*>(&p0), bias);
+    hi = __hsub2(*reinterpret_cast<const half2*>(&p1), bias);
 }
 
 // Block-scaled dequant: subtract the FP16 bias first, then multiply, matching the
@@ -2163,13 +2159,10 @@ __device__ __forceinline__ void qsa_i8x4_to_half2(uint32_t codes, half2& lo, hal
 __device__ __forceinline__ void qsa_i8x4_to_half2_scaled(
     uint32_t codes, half2 scale, half2& lo, half2& hi
 ) {
-    const uint32_t biased = codes ^ 0x80808080u;
-    const uint32_t p0 = __byte_perm(biased, 0x64646464u, 0x4140);
-    const uint32_t p1 = __byte_perm(biased, 0x64646464u, 0x4342);
-    __half2_raw r0{(uint16_t)p0, (uint16_t)(p0 >> 16)};
-    __half2_raw r1{(uint16_t)p1, (uint16_t)(p1 >> 16)};
-    half2 raw0 = *reinterpret_cast<const half2*>(&r0);
-    half2 raw1 = *reinterpret_cast<const half2*>(&r1);
+    const uint32_t p0 = __byte_perm(codes, 0x64646464u, 0x4140);
+    const uint32_t p1 = __byte_perm(codes, 0x64646464u, 0x4342);
+    half2 raw0 = *reinterpret_cast<const half2*>(&p0);
+    half2 raw1 = *reinterpret_cast<const half2*>(&p1);
     const half2 bias = __float2half2_rn(1152.0f);
     lo = __hmul2(__hsub2(raw0, bias), scale);
     hi = __hmul2(__hsub2(raw1, bias), scale);
@@ -2398,12 +2391,12 @@ __global__ void __launch_bounds__(128) k_qsa_gqa8_f16tc_iq(
                             hv[j] = __hmul2(hv[j], vsc2);
                         }
                     } else {
-                        const int8_t* kp = reinterpret_cast<const int8_t*>(&ku);
-                        const int8_t* vp = reinterpret_cast<const int8_t*>(&vu);
+                        const uint8_t* kp = reinterpret_cast<const uint8_t*>(&ku);
+                        const uint8_t* vp = reinterpret_cast<const uint8_t*>(&vu);
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            hk[j] = __hmul2(__halves2half2(__int2half_rn((int)kp[2*j]), __int2half_rn((int)kp[2*j+1])), ksc2);
-                            hv[j] = __hmul2(__halves2half2(__int2half_rn((int)vp[2*j]), __int2half_rn((int)vp[2*j+1])), vsc2);
+                            hk[j] = __hmul2(__halves2half2(__int2half_rn((int)kp[2*j] - 128), __int2half_rn((int)kp[2*j+1] - 128)), ksc2);
+                            hv[j] = __hmul2(__halves2half2(__int2half_rn((int)vp[2*j] - 128), __int2half_rn((int)vp[2*j+1] - 128)), vsc2);
                         }
                     }
                 } else if constexpr (KV_MODE == 2) {
@@ -2868,53 +2861,121 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
             int p = idx >> 5, c = (idx & 31) * 8;
             int pos0 = s_pos[2*p], pos1 = s_pos[2*p+1];
             int blk32 = c >> 5;
-            half2 ha[4], hb[4];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                ha[j] = __float2half2_rn(0.0f);
-                hb[j] = __float2half2_rn(0.0f);
-            }
-            if (pos0 >= 0) {
-                size_t kv = (size_t)pos0 * 2 + kh;
-                if (pos0 < kv_vram_cap) {
-                    half2 vsc = __half2half2(V_scales[kv * 8 + blk32]);
-                    uint2 vu = *reinterpret_cast<const uint2*>(V_cache + kv * 256 + c);
-                    qsa_i8x4_to_half2(vu.x, ha[0], ha[1]);
-                    qsa_i8x4_to_half2(vu.y, ha[2], ha[3]);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) ha[j] = __hmul2(ha[j], vsc);
-                } else {
-                    half2 vsc = __half2half2(V_scales_hi[kv * 8 + blk32]);
-                    uint32_t vw = *reinterpret_cast<const uint32_t*>(
-                        reinterpret_cast<const uint8_t*>(V_cache_hi) + kv * 128 + (c >> 1));
-                    qsa_u4x8_to_half2(vw, ha);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) ha[j] = __hmul2(ha[j], vsc);
-                }
-            }
-            if (pos1 >= 0) {
-                size_t kv = (size_t)pos1 * 2 + kh;
-                if (pos1 < kv_vram_cap) {
-                    half2 vsc = __half2half2(V_scales[kv * 8 + blk32]);
-                    uint2 vu = *reinterpret_cast<const uint2*>(V_cache + kv * 256 + c);
-                    qsa_i8x4_to_half2(vu.x, hb[0], hb[1]);
-                    qsa_i8x4_to_half2(vu.y, hb[2], hb[3]);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) hb[j] = __hmul2(hb[j], vsc);
-                } else {
-                    half2 vsc = __half2half2(V_scales_hi[kv * 8 + blk32]);
-                    uint32_t vw = *reinterpret_cast<const uint32_t*>(
-                        reinterpret_cast<const uint8_t*>(V_cache_hi) + kv * 128 + (c >> 1));
-                    qsa_u4x8_to_half2(vw, hb);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) hb[j] = __hmul2(hb[j], vsc);
-                }
-            }
             half2 ov[8];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                ov[2*j+0] = __halves2half2(__low2half(ha[j]),  __low2half(hb[j]));
-                ov[2*j+1] = __halves2half2(__high2half(ha[j]), __high2half(hb[j]));
+            bool ok0 = (pos0 >= 0), ok1 = (pos1 >= 0);
+            bool fast = false;
+            if (ok0 && ok1) {
+                size_t kv0 = (size_t)pos0 * 2 + kh;
+                size_t kv1 = (size_t)pos1 * 2 + kh;
+                bool hi0 = (pos0 >= kv_vram_cap);
+                bool hi1 = (pos1 >= kv_vram_cap);
+                if (hi0 == hi1) {
+                    half h0 = (hi0 ? V_scales_hi : V_scales)[kv0 * 8 + blk32];
+                    half h1 = (hi0 ? V_scales_hi : V_scales)[kv1 * 8 + blk32];
+                    half2 vscp = __halves2half2(h0, h1);
+                    if (!hi0) {
+                        const half2 bias = __float2half2_rn(1152.0f);
+                        uint2 u0 = *reinterpret_cast<const uint2*>(V_cache + kv0 * 256 + c);
+                        uint2 u1 = *reinterpret_cast<const uint2*>(V_cache + kv1 * 256 + c);
+                        uint32_t P01 = __byte_perm(u0.x, u1.x, 0x5140u);
+                        uint32_t P23 = __byte_perm(u0.x, u1.x, 0x7362u);
+                        uint32_t P45 = __byte_perm(u0.y, u1.y, 0x5140u);
+                        uint32_t P67 = __byte_perm(u0.y, u1.y, 0x7362u);
+                        uint32_t r0 = __byte_perm(P01, 0x64646464u, 0x4140u);
+                        uint32_t r1 = __byte_perm(P01, 0x64646464u, 0x4342u);
+                        uint32_t r2 = __byte_perm(P23, 0x64646464u, 0x4140u);
+                        uint32_t r3 = __byte_perm(P23, 0x64646464u, 0x4342u);
+                        uint32_t r4 = __byte_perm(P45, 0x64646464u, 0x4140u);
+                        uint32_t r5 = __byte_perm(P45, 0x64646464u, 0x4342u);
+                        uint32_t r6 = __byte_perm(P67, 0x64646464u, 0x4140u);
+                        uint32_t r7 = __byte_perm(P67, 0x64646464u, 0x4342u);
+                        ov[0] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r0), bias), vscp);
+                        ov[1] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r1), bias), vscp);
+                        ov[2] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r2), bias), vscp);
+                        ov[3] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r3), bias), vscp);
+                        ov[4] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r4), bias), vscp);
+                        ov[5] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r5), bias), vscp);
+                        ov[6] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r6), bias), vscp);
+                        ov[7] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r7), bias), vscp);
+                    } else {
+                        const half2 bias = __float2half2_rn(1032.0f);
+                        uint32_t w0 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache_hi) + kv0 * 128 + (c >> 1));
+                        uint32_t w1 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache_hi) + kv1 * 128 + (c >> 1));
+                        uint32_t lo0 = w0 & 0x0F0F0F0Fu, hi0b = (w0 >> 4) & 0x0F0F0F0Fu;
+                        uint32_t lo1 = w1 & 0x0F0F0F0Fu, hi1b = (w1 >> 4) & 0x0F0F0F0Fu;
+                        uint32_t L0 = __byte_perm(lo0, lo1, 0x5140u);
+                        uint32_t L1 = __byte_perm(lo0, lo1, 0x7362u);
+                        uint32_t H0 = __byte_perm(hi0b, hi1b, 0x5140u);
+                        uint32_t H1 = __byte_perm(hi0b, hi1b, 0x7362u);
+                        uint32_t r0 = __byte_perm(L0, 0x64646464u, 0x4140u);
+                        uint32_t r1 = __byte_perm(L0, 0x64646464u, 0x4342u);
+                        uint32_t r2 = __byte_perm(L1, 0x64646464u, 0x4140u);
+                        uint32_t r3 = __byte_perm(L1, 0x64646464u, 0x4342u);
+                        uint32_t r4 = __byte_perm(H0, 0x64646464u, 0x4140u);
+                        uint32_t r5 = __byte_perm(H0, 0x64646464u, 0x4342u);
+                        uint32_t r6 = __byte_perm(H1, 0x64646464u, 0x4140u);
+                        uint32_t r7 = __byte_perm(H1, 0x64646464u, 0x4342u);
+                        // dims: L0 -> d0,d2 ; L1 -> d4,d6 ; H0 -> d1,d3 ; H1 -> d5,d7
+                        ov[0] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r0), bias), vscp);
+                        ov[2] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r1), bias), vscp);
+                        ov[4] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r2), bias), vscp);
+                        ov[6] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r3), bias), vscp);
+                        ov[1] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r4), bias), vscp);
+                        ov[3] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r5), bias), vscp);
+                        ov[5] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r6), bias), vscp);
+                        ov[7] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r7), bias), vscp);
+                    }
+                    fast = true;
+                }
+            }
+            if (!fast) {
+                half2 ha[4], hb[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ha[j] = __float2half2_rn(0.0f);
+                    hb[j] = __float2half2_rn(0.0f);
+                }
+                if (ok0) {
+                    size_t kv = (size_t)pos0 * 2 + kh;
+                    if (pos0 < kv_vram_cap) {
+                        half2 vsc = __half2half2(V_scales[kv * 8 + blk32]);
+                        uint2 vu = *reinterpret_cast<const uint2*>(V_cache + kv * 256 + c);
+                        qsa_i8x4_to_half2(vu.x, ha[0], ha[1]);
+                        qsa_i8x4_to_half2(vu.y, ha[2], ha[3]);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) ha[j] = __hmul2(ha[j], vsc);
+                    } else {
+                        half2 vsc = __half2half2(V_scales_hi[kv * 8 + blk32]);
+                        uint32_t vw = *reinterpret_cast<const uint32_t*>(
+                            reinterpret_cast<const uint8_t*>(V_cache_hi) + kv * 128 + (c >> 1));
+                        qsa_u4x8_to_half2(vw, ha);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) ha[j] = __hmul2(ha[j], vsc);
+                    }
+                }
+                if (ok1) {
+                    size_t kv = (size_t)pos1 * 2 + kh;
+                    if (pos1 < kv_vram_cap) {
+                        half2 vsc = __half2half2(V_scales[kv * 8 + blk32]);
+                        uint2 vu = *reinterpret_cast<const uint2*>(V_cache + kv * 256 + c);
+                        qsa_i8x4_to_half2(vu.x, hb[0], hb[1]);
+                        qsa_i8x4_to_half2(vu.y, hb[2], hb[3]);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) hb[j] = __hmul2(hb[j], vsc);
+                    } else {
+                        half2 vsc = __half2half2(V_scales_hi[kv * 8 + blk32]);
+                        uint32_t vw = *reinterpret_cast<const uint32_t*>(
+                            reinterpret_cast<const uint8_t*>(V_cache_hi) + kv * 128 + (c >> 1));
+                        qsa_u4x8_to_half2(vw, hb);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) hb[j] = __hmul2(hb[j], vsc);
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ov[2*j+0] = __halves2half2(__low2half(ha[j]),  __low2half(hb[j]));
+                    ov[2*j+1] = __halves2half2(__high2half(ha[j]), __high2half(hb[j]));
+                }
             }
             reinterpret_cast<uint4*>(&sVp[p][c])[0] = *reinterpret_cast<const uint4*>(&ov[0]);
             reinterpret_cast<uint4*>(&sVp[p][c])[1] = *reinterpret_cast<const uint4*>(&ov[4]);
@@ -3186,7 +3247,7 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1
 ) {
-    asm volatile(
+    asm(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
@@ -3377,12 +3438,10 @@ __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj_sk4(
     v = __bfloat162float(vb);
 
     int lane = tid & 31, blk = tid >> 5;
-    float amax = warp_reduce_max(fabsf(v));
+    float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
     float d = amax * (1.0f / 127.0f);
     int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-    int sum_q = q;
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, o);
+    int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
     block_q8_1* dst = down_q8 + (size_t)b * 8 + blk;
     dst->qs[lane] = (int8_t)q;
     if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -3516,12 +3575,10 @@ __global__ void __launch_bounds__(256) k_hc_down_silu_q8_inj_sk8(
     v = __bfloat162float(vb);
 
     int lane = tid & 31, blk = tid >> 5;
-    float amax = warp_reduce_max(fabsf(v));
+    float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
     float d = amax * (1.0f / 127.0f);
     int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-    int sum_q = q;
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, o);
+    int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
     block_q8_1* dst = down_q8 + (size_t)b * 8 + blk;
     dst->qs[lane] = (int8_t)q;
     if (lane == 0) dst->ds = __floats2half2_rn(d, d * (float)sum_q);
@@ -3632,12 +3689,10 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
             mixed_out[(size_t)(b_off + lt) * HIDDEN_SIZE + qblk * 32 + lane] = yb;
             if (mixed_q8 != nullptr || mixed_qs != nullptr) {
                 float yf = __bfloat162float(yb);
-                float amax = warp_reduce_max(fabsf(yf));
+                float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(yf))));
                 float d = amax * (1.0f / 127.0f);
                 int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(yf * (127.0f / amax)))) : 0;
-                int sum_q = q;
-                #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, o);
+                int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
                 if (mixed_qs != nullptr) {
                     mixed_qs[(size_t)(b_off + lt) * HIDDEN_SIZE + qblk * 32 + lane] = (int8_t)q;
                     if (lane == 0) mixed_ds[(size_t)(b_off + lt) * 64 + qblk] = __floats2half2_rn(d, d * (float)sum_q);
@@ -3744,12 +3799,10 @@ __global__ void __launch_bounds__(256, 3) k_hc_up_mix_q8_persist(
                 mixed_out[(size_t)(b_off + lt) * HIDDEN_SIZE + qblk * 32 + lane] = yb;
                 if (mixed_q8 != nullptr || mixed_qs != nullptr) {
                     float yf = __bfloat162float(yb);
-                    float amax = warp_reduce_max(fabsf(yf));
+                    float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(yf))));
                     float d = amax * (1.0f / 127.0f);
                     int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(yf * (127.0f / amax)))) : 0;
-                    int sum_q = q;
-                    #pragma unroll
-                    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, o);
+                    int sum_q = __reduce_add_sync(0xFFFFFFFFu, q);
                     if (mixed_qs != nullptr) {
                         mixed_qs[(size_t)(b_off + lt) * HIDDEN_SIZE + qblk * 32 + lane] = (int8_t)q;
                         if (lane == 0) mixed_ds[(size_t)(b_off + lt) * 64 + qblk] = __floats2half2_rn(d, d * (float)sum_q);
@@ -4350,12 +4403,10 @@ __global__ void __launch_bounds__(256) k_moe_gu_silu_s8tc_pf_wl(
             float g = s_rg[(0*32+t)*32+lane] + s_rg[(1*32+t)*32+lane];
             float u = s_ru[(0*32+t)*32+lane] + s_ru[(1*32+t)*32+lane];
             float v = __bfloat162float(__float2bfloat16(silu_f32(g) * u));
-            float amax = warp_reduce_max(fabsf(v));
+            float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
             float d = amax * (1.0f / 127.0f);
             int q = (amax > 0.0f) ? max(-127, min(127, __float2int_rn(v * (127.0f / amax)))) : 0;
-            int sq = q;
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+            int sq = __reduce_add_sync(0xFFFFFFFFu, q);
             int pos_i = start + tok_base + t;
             inter_qs[(size_t)pos_i * MOE_INTER + blk * 32 + lane] = (int8_t)q;
             if (lane == 0) inter_ds[(size_t)pos_i * 16 + blk] = __floats2half2_rn(d, d * (float)sq);

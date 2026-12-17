@@ -344,3 +344,45 @@ Validation:
   `271 727 1817 36040 74830 11 3136 20759`.
 - Receipts: `fix2_pair.log`, `fix2.log` (in this directory),
   `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp016).
+
+
+## Wave 4: non-volatile MMA schedule, redux.sync epilogues, pre-biased INT8 KV + V fast path (2026-12-17)
+
+Exact-math optimizations after exp016 (suffix fresh 5.36K/5.25K tok/s, profile 642.3 ms):
+
+1. **Non-volatile MMA inline asm** (`mma_m16n8k32_s8`, `mma_m16n8k16_s8`, `mma_m16n8k16_f16`,
+   `mma_m16n8k16_bf16`): lets ptxas schedule independent loads/dequant across MMA issue
+   slots (hash-verified bit-identical in standalone MoE and attention benches).
+2. **Warp `redux.sync` reductions** in every BF16/INT8 MoE/HC quant epilogue:
+   `__reduce_max_sync` on non-negative float bits (== fmaxf for finite values) and
+   `__reduce_add_sync` for exact integer `sum_q`/`sq` reductions (bit-identical outputs).
+3. **Pre-biased INT8 KV cache** (`byte = q + 128`) written by the QKV store and compact
+   boundary conversions, consumed by all INT8 attention paths (perm/mixed prefill,
+   PACKED_I8 f16tc, split-KV decode, compact). Drops the XOR from every 4-byte dequant.
+   Also fixed `__half2_raw{...}` construction in `qsa_i8x4_to_half2(_scaled)` that was
+   generating two extra SHF+PRMT per half2 (replaced by direct reinterpret).
+4. **Interleave-first V staging** in `k_qsa_gqa8_prefill_mixed_perm`: dequant/sign bytes are
+   interleaved across the token pair before the magic-half conversion and scaled with a
+   packed `half2(vsc0, vsc1)`; falls back to the original path for mixed/invalid pairs.
+   Bit-identical outputs (hash-verified standalone + full engine parity).
+
+Measurements (default flags, no profile, async adapt on):
+
+| Metric | exp016 (before) | exp017 (after) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.762 s / 5,459.5 tok/s | **4.694 s / 5,538.5 tok/s** |
+| Fill 55K TTFT / prefill | 5.710 s / 5,327.8 tok/s | **5.595 s / 5,437.6 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.648 s / 5,361.9 tok/s | **0.641 s / 5,417.0 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 0.724 s / 5,245.7 tok/s | **0.709 s / 5,357.9 tok/s** |
+| Suffix n8 decode tok/s | 149.2 / 223.7 | **149.5 / 226.7** |
+| 26K suffix profile total | 642.3 ms | **638.3 ms** (with profile env) |
+| `moe_g0` / `qsa_attn` / `hc_in` | 158.7 / 100.0 / 17.2 ms | **155.5 / 97.4 / 15.8 ms** |
+
+Validation:
+- Gate A edge parity (`nospec == dflash2 == hybrid`, lengths 65,67,100,128,156,333,16501 x16 on
+  `iq2s_abl`): **0-diff PASS** (`parity_after_opt4.log`, `parity_logs_after_opt4/`).
+- Long-output/large-context 1:1 parity: 3,072/3,072 tokens identical to PolyStrata
+  (`parity_long_after_opt4.log`, `tools/compare_long_parity.py` -> `ALL_1TO1: True`).
+- Suffix/fill output IDs unchanged.
+- Receipts: `fix3_pair.log`, `fix3.log` (in this directory),
+  `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp017).
