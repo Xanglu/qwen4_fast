@@ -2809,8 +2809,8 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
     int n_items = (topk_grp != nullptr) ? (n_grp_items * 4 + tail_len) : valid_len;
 
-    __shared__ __align__(16) half2 sVp[8][264];
-    __shared__ float sS_part[4][16][8];
+    __shared__ __align__(16) uint4 sVp4[4][130];
+    __shared__ float sS_part[4][16][10];
     __shared__ half  sP[8][24];
     __shared__ float s_alpha[8];
     __shared__ int   s_pos[16];
@@ -2857,30 +2857,36 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
     __syncthreads();
     for (int ii = 0; ii < n_items; ii += 16) {
 
-        for (int idx = tid; idx < 8 * 32; idx += 128) {
-            int p = idx >> 5, c = (idx & 31) * 8;
-            int pos0 = s_pos[2*p], pos1 = s_pos[2*p+1];
+        {
+            int p0 = wid, p1 = wid + 4;
+            int c = lane * 8;
             int blk32 = c >> 5;
-            half2 ov[8];
-            bool ok0 = (pos0 >= 0), ok1 = (pos1 >= 0);
-            bool fast = false;
-            if (ok0 && ok1) {
-                size_t kv0 = (size_t)pos0 * 2 + kh;
-                size_t kv1 = (size_t)pos1 * 2 + kh;
-                bool hi0 = (pos0 >= kv_vram_cap);
-                bool hi1 = (pos1 >= kv_vram_cap);
-                if (hi0 == hi1) {
-                    half h0 = (hi0 ? V_scales_hi : V_scales)[kv0 * 8 + blk32];
-                    half h1 = (hi0 ? V_scales_hi : V_scales)[kv1 * 8 + blk32];
-                    half2 vscp = __halves2half2(h0, h1);
+            int pos00 = s_pos[2*p0], pos01 = s_pos[2*p0+1];
+            int pos10 = s_pos[2*p1], pos11 = s_pos[2*p1+1];
+            bool fast = (pos00 >= 0 && pos01 >= 0 && pos10 >= 0 && pos11 >= 0);
+            bool hi0 = (pos00 >= kv_vram_cap), hi1 = (pos01 >= kv_vram_cap);
+            bool hi2 = (pos10 >= kv_vram_cap), hi3 = (pos11 >= kv_vram_cap);
+            fast = fast && (hi0 == hi1 && hi0 == hi2 && hi0 == hi3);
+            bool fast_all = __all_sync(0xFFFFFFFFu, fast);
+            if (fast_all) {
+                {
+                    size_t kv00 = (size_t)pos00 * 2 + kh, kv01 = (size_t)pos01 * 2 + kh;
+                    size_t kv10 = (size_t)pos10 * 2 + kh, kv11 = (size_t)pos11 * 2 + kh;
+                    half2 ov0[8], ov1[8];
                     if (!hi0) {
+                        half h00 = V_scales[kv00 * 8 + blk32], h01 = V_scales[kv01 * 8 + blk32];
+                        half h10 = V_scales[kv10 * 8 + blk32], h11 = V_scales[kv11 * 8 + blk32];
+                        uint2 u00 = *reinterpret_cast<const uint2*>(V_cache + kv00 * 256 + c);
+                        uint2 u01 = *reinterpret_cast<const uint2*>(V_cache + kv01 * 256 + c);
+                        uint2 u10 = *reinterpret_cast<const uint2*>(V_cache + kv10 * 256 + c);
+                        uint2 u11 = *reinterpret_cast<const uint2*>(V_cache + kv11 * 256 + c);
                         const half2 bias = __float2half2_rn(1152.0f);
-                        uint2 u0 = *reinterpret_cast<const uint2*>(V_cache + kv0 * 256 + c);
-                        uint2 u1 = *reinterpret_cast<const uint2*>(V_cache + kv1 * 256 + c);
-                        uint32_t P01 = __byte_perm(u0.x, u1.x, 0x5140u);
-                        uint32_t P23 = __byte_perm(u0.x, u1.x, 0x7362u);
-                        uint32_t P45 = __byte_perm(u0.y, u1.y, 0x5140u);
-                        uint32_t P67 = __byte_perm(u0.y, u1.y, 0x7362u);
+                        half2 vscp0 = __halves2half2(h00, h01);
+                        half2 vscp1 = __halves2half2(h10, h11);
+                        uint32_t P01 = __byte_perm(u00.x, u01.x, 0x5140u);
+                        uint32_t P23 = __byte_perm(u00.x, u01.x, 0x7362u);
+                        uint32_t P45 = __byte_perm(u00.y, u01.y, 0x5140u);
+                        uint32_t P67 = __byte_perm(u00.y, u01.y, 0x7362u);
                         uint32_t r0 = __byte_perm(P01, 0x64646464u, 0x4140u);
                         uint32_t r1 = __byte_perm(P01, 0x64646464u, 0x4342u);
                         uint32_t r2 = __byte_perm(P23, 0x64646464u, 0x4140u);
@@ -2889,109 +2895,252 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
                         uint32_t r5 = __byte_perm(P45, 0x64646464u, 0x4342u);
                         uint32_t r6 = __byte_perm(P67, 0x64646464u, 0x4140u);
                         uint32_t r7 = __byte_perm(P67, 0x64646464u, 0x4342u);
-                        ov[0] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r0), bias), vscp);
-                        ov[1] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r1), bias), vscp);
-                        ov[2] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r2), bias), vscp);
-                        ov[3] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r3), bias), vscp);
-                        ov[4] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r4), bias), vscp);
-                        ov[5] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r5), bias), vscp);
-                        ov[6] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r6), bias), vscp);
-                        ov[7] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r7), bias), vscp);
+                        ov0[0] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r0), bias), vscp0);
+                        ov0[1] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r1), bias), vscp0);
+                        ov0[2] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r2), bias), vscp0);
+                        ov0[3] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r3), bias), vscp0);
+                        ov0[4] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r4), bias), vscp0);
+                        ov0[5] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r5), bias), vscp0);
+                        ov0[6] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r6), bias), vscp0);
+                        ov0[7] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r7), bias), vscp0);
+                        P01 = __byte_perm(u10.x, u11.x, 0x5140u);
+                        P23 = __byte_perm(u10.x, u11.x, 0x7362u);
+                        P45 = __byte_perm(u10.y, u11.y, 0x5140u);
+                        P67 = __byte_perm(u10.y, u11.y, 0x7362u);
+                        r0 = __byte_perm(P01, 0x64646464u, 0x4140u);
+                        r1 = __byte_perm(P01, 0x64646464u, 0x4342u);
+                        r2 = __byte_perm(P23, 0x64646464u, 0x4140u);
+                        r3 = __byte_perm(P23, 0x64646464u, 0x4342u);
+                        r4 = __byte_perm(P45, 0x64646464u, 0x4140u);
+                        r5 = __byte_perm(P45, 0x64646464u, 0x4342u);
+                        r6 = __byte_perm(P67, 0x64646464u, 0x4140u);
+                        r7 = __byte_perm(P67, 0x64646464u, 0x4342u);
+                        ov1[0] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r0), bias), vscp1);
+                        ov1[1] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r1), bias), vscp1);
+                        ov1[2] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r2), bias), vscp1);
+                        ov1[3] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r3), bias), vscp1);
+                        ov1[4] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r4), bias), vscp1);
+                        ov1[5] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r5), bias), vscp1);
+                        ov1[6] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r6), bias), vscp1);
+                        ov1[7] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r7), bias), vscp1);
                     } else {
+                        half h00 = V_scales_hi[kv00 * 8 + blk32], h01 = V_scales_hi[kv01 * 8 + blk32];
+                        half h10 = V_scales_hi[kv10 * 8 + blk32], h11 = V_scales_hi[kv11 * 8 + blk32];
+                        uint32_t w00 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache_hi) + kv00 * 128 + (c >> 1));
+                        uint32_t w01 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache_hi) + kv01 * 128 + (c >> 1));
+                        uint32_t w10 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache_hi) + kv10 * 128 + (c >> 1));
+                        uint32_t w11 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache_hi) + kv11 * 128 + (c >> 1));
                         const half2 bias = __float2half2_rn(1032.0f);
-                        uint32_t w0 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache_hi) + kv0 * 128 + (c >> 1));
-                        uint32_t w1 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(V_cache_hi) + kv1 * 128 + (c >> 1));
-                        uint32_t lo0 = w0 & 0x0F0F0F0Fu, hi0b = (w0 >> 4) & 0x0F0F0F0Fu;
-                        uint32_t lo1 = w1 & 0x0F0F0F0Fu, hi1b = (w1 >> 4) & 0x0F0F0F0Fu;
-                        uint32_t L0 = __byte_perm(lo0, lo1, 0x5140u);
-                        uint32_t L1 = __byte_perm(lo0, lo1, 0x7362u);
-                        uint32_t H0 = __byte_perm(hi0b, hi1b, 0x5140u);
-                        uint32_t H1 = __byte_perm(hi0b, hi1b, 0x7362u);
-                        uint32_t r0 = __byte_perm(L0, 0x64646464u, 0x4140u);
-                        uint32_t r1 = __byte_perm(L0, 0x64646464u, 0x4342u);
-                        uint32_t r2 = __byte_perm(L1, 0x64646464u, 0x4140u);
-                        uint32_t r3 = __byte_perm(L1, 0x64646464u, 0x4342u);
-                        uint32_t r4 = __byte_perm(H0, 0x64646464u, 0x4140u);
-                        uint32_t r5 = __byte_perm(H0, 0x64646464u, 0x4342u);
-                        uint32_t r6 = __byte_perm(H1, 0x64646464u, 0x4140u);
-                        uint32_t r7 = __byte_perm(H1, 0x64646464u, 0x4342u);
-                        // dims: L0 -> d0,d2 ; L1 -> d4,d6 ; H0 -> d1,d3 ; H1 -> d5,d7
-                        ov[0] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r0), bias), vscp);
-                        ov[2] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r1), bias), vscp);
-                        ov[4] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r2), bias), vscp);
-                        ov[6] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r3), bias), vscp);
-                        ov[1] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r4), bias), vscp);
-                        ov[3] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r5), bias), vscp);
-                        ov[5] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r6), bias), vscp);
-                        ov[7] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r7), bias), vscp);
+                        half2 vscp0 = __halves2half2(h00, h01);
+                        half2 vscp1 = __halves2half2(h10, h11);
+                        #define QSA_DQ4(w00,w01,ov,vscp) do { \
+                        uint32_t lo0 = (w00) & 0x0F0F0F0Fu, hi0b = ((w00) >> 4) & 0x0F0F0F0Fu; \
+                        uint32_t lo1 = (w01) & 0x0F0F0F0Fu, hi1b = ((w01) >> 4) & 0x0F0F0F0Fu; \
+                        uint32_t L0 = __byte_perm(lo0, lo1, 0x5140u); \
+                        uint32_t L1 = __byte_perm(lo0, lo1, 0x7362u); \
+                        uint32_t H0 = __byte_perm(hi0b, hi1b, 0x5140u); \
+                        uint32_t H1 = __byte_perm(hi0b, hi1b, 0x7362u); \
+                        uint32_t r0 = __byte_perm(L0, 0x64646464u, 0x4140u); \
+                        uint32_t r1 = __byte_perm(L0, 0x64646464u, 0x4342u); \
+                        uint32_t r2 = __byte_perm(L1, 0x64646464u, 0x4140u); \
+                        uint32_t r3 = __byte_perm(L1, 0x64646464u, 0x4342u); \
+                        uint32_t r4 = __byte_perm(H0, 0x64646464u, 0x4140u); \
+                        uint32_t r5 = __byte_perm(H0, 0x64646464u, 0x4342u); \
+                        uint32_t r6 = __byte_perm(H1, 0x64646464u, 0x4140u); \
+                        uint32_t r7 = __byte_perm(H1, 0x64646464u, 0x4342u); \
+                        (ov)[0] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r0), bias), vscp); \
+                        (ov)[2] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r1), bias), vscp); \
+                        (ov)[4] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r2), bias), vscp); \
+                        (ov)[6] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r3), bias), vscp); \
+                        (ov)[1] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r4), bias), vscp); \
+                        (ov)[3] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r5), bias), vscp); \
+                        (ov)[5] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r6), bias), vscp); \
+                        (ov)[7] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&r7), bias), vscp); \
+                        } while (0)
+                        QSA_DQ4(w00, w01, ov0, vscp0);
+                        QSA_DQ4(w10, w11, ov1, vscp1);
+                        #undef QSA_DQ4
                     }
-                    fast = true;
+                    {
+                        int pair0 = c >> 1;
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            int pr = pair0 + i;
+                            int sw = pr ^ ((pr >> 3) & 7);
+                            uint4 e;
+                            e.x = *reinterpret_cast<const uint32_t*>(&ov0[2*i+0]);
+                            e.y = *reinterpret_cast<const uint32_t*>(&ov1[2*i+0]);
+                            e.z = *reinterpret_cast<const uint32_t*>(&ov0[2*i+1]);
+                            e.w = *reinterpret_cast<const uint32_t*>(&ov1[2*i+1]);
+                            sVp4[wid][sw] = e;
+                        }
+                    }
                 }
             }
-            if (!fast) {
-                half2 ha[4], hb[4];
+            if (!fast_all) {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    ha[j] = __float2half2_rn(0.0f);
-                    hb[j] = __float2half2_rn(0.0f);
-                }
-                if (ok0) {
-                    size_t kv = (size_t)pos0 * 2 + kh;
-                    if (pos0 < kv_vram_cap) {
-                        half2 vsc = __half2half2(V_scales[kv * 8 + blk32]);
-                        uint2 vu = *reinterpret_cast<const uint2*>(V_cache + kv * 256 + c);
-                        qsa_i8x4_to_half2(vu.x, ha[0], ha[1]);
-                        qsa_i8x4_to_half2(vu.y, ha[2], ha[3]);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) ha[j] = __hmul2(ha[j], vsc);
-                    } else {
-                        half2 vsc = __half2half2(V_scales_hi[kv * 8 + blk32]);
-                        uint32_t vw = *reinterpret_cast<const uint32_t*>(
-                            reinterpret_cast<const uint8_t*>(V_cache_hi) + kv * 128 + (c >> 1));
-                        qsa_u4x8_to_half2(vw, ha);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) ha[j] = __hmul2(ha[j], vsc);
+                for (int pi = 0; pi < 2; ++pi) {
+                    int p = (pi == 0) ? p0 : p1;
+                    int pos0 = s_pos[2*p], pos1 = s_pos[2*p+1];
+                    int blk32 = c >> 5;
+                    half2 ov[8];
+                    half2 ha[4], hb[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        ha[j] = __float2half2_rn(0.0f);
+                        hb[j] = __float2half2_rn(0.0f);
+                    }
+                    if (pos0 >= 0) {
+                        size_t kv = (size_t)pos0 * 2 + kh;
+                        if (pos0 < kv_vram_cap) {
+                            half2 vsc = __half2half2(V_scales[kv * 8 + blk32]);
+                            uint2 vu = *reinterpret_cast<const uint2*>(V_cache + kv * 256 + c);
+                            qsa_i8x4_to_half2(vu.x, ha[0], ha[1]);
+                            qsa_i8x4_to_half2(vu.y, ha[2], ha[3]);
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) ha[j] = __hmul2(ha[j], vsc);
+                        } else {
+                            half2 vsc = __half2half2(V_scales_hi[kv * 8 + blk32]);
+                            uint32_t vw = *reinterpret_cast<const uint32_t*>(
+                                reinterpret_cast<const uint8_t*>(V_cache_hi) + kv * 128 + (c >> 1));
+                            qsa_u4x8_to_half2(vw, ha);
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) ha[j] = __hmul2(ha[j], vsc);
+                        }
+                    }
+                    if (pos1 >= 0) {
+                        size_t kv = (size_t)pos1 * 2 + kh;
+                        if (pos1 < kv_vram_cap) {
+                            half2 vsc = __half2half2(V_scales[kv * 8 + blk32]);
+                            uint2 vu = *reinterpret_cast<const uint2*>(V_cache + kv * 256 + c);
+                            qsa_i8x4_to_half2(vu.x, hb[0], hb[1]);
+                            qsa_i8x4_to_half2(vu.y, hb[2], hb[3]);
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) hb[j] = __hmul2(hb[j], vsc);
+                        } else {
+                            half2 vsc = __half2half2(V_scales_hi[kv * 8 + blk32]);
+                            uint32_t vw = *reinterpret_cast<const uint32_t*>(
+                                reinterpret_cast<const uint8_t*>(V_cache_hi) + kv * 128 + (c >> 1));
+                            qsa_u4x8_to_half2(vw, hb);
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) hb[j] = __hmul2(hb[j], vsc);
+                        }
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        ov[2*j+0] = __halves2half2(__low2half(ha[j]),  __low2half(hb[j]));
+                        ov[2*j+1] = __halves2half2(__high2half(ha[j]), __high2half(hb[j]));
+                    }
+                    int pair0 = c >> 1;
+                    int hi_slot = (pi == 1) ? 1 : 0;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int pr = pair0 + i;
+                        int sw = pr ^ ((pr >> 3) & 7);
+                        half2* h = reinterpret_cast<half2*>(&sVp4[wid][sw]);
+                        h[hi_slot]     = ov[2*i+0];
+                        h[hi_slot + 2] = ov[2*i+1];
                     }
                 }
-                if (ok1) {
-                    size_t kv = (size_t)pos1 * 2 + kh;
-                    if (pos1 < kv_vram_cap) {
-                        half2 vsc = __half2half2(V_scales[kv * 8 + blk32]);
-                        uint2 vu = *reinterpret_cast<const uint2*>(V_cache + kv * 256 + c);
-                        qsa_i8x4_to_half2(vu.x, hb[0], hb[1]);
-                        qsa_i8x4_to_half2(vu.y, hb[2], hb[3]);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) hb[j] = __hmul2(hb[j], vsc);
-                    } else {
-                        half2 vsc = __half2half2(V_scales_hi[kv * 8 + blk32]);
-                        uint32_t vw = *reinterpret_cast<const uint32_t*>(
-                            reinterpret_cast<const uint8_t*>(V_cache_hi) + kv * 128 + (c >> 1));
-                        qsa_u4x8_to_half2(vw, hb);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) hb[j] = __hmul2(hb[j], vsc);
-                    }
-                }
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    ov[2*j+0] = __halves2half2(__low2half(ha[j]),  __low2half(hb[j]));
-                    ov[2*j+1] = __halves2half2(__high2half(ha[j]), __high2half(hb[j]));
-                }
-            }
-            {
-                int chunk0 = c >> 2;
-                int sw0 = chunk0 ^ ((chunk0 >> 3) & 7);
-                uint4* rowp = reinterpret_cast<uint4*>(&sVp[p][0]);
-                rowp[sw0] = *reinterpret_cast<const uint4*>(&ov[0]);
-                rowp[sw0 ^ 1] = *reinterpret_cast<const uint4*>(&ov[4]);
             }
         }
 
         int pos0 = s_pos[gid], pos1 = s_pos[gid + 8];
         float sc[4] = {0,0,0,0};
+        const bool ok0 = (pos0 >= 0), ok1 = (pos1 >= 0);
+        const bool hi0 = (pos0 >= kv_vram_cap), hi1 = (pos1 >= kv_vram_cap);
         const size_t kv0 = (size_t)pos0 * 2 + kh;
         const size_t kv1 = (size_t)pos1 * 2 + kh;
-        const bool hi0 = (pos0 >= kv_vram_cap);
-        const bool hi1 = (pos1 >= kv_vram_cap);
+        bool kfast = (ok0 && ok1 && hi0 == hi1);
+        bool kfast_all = __all_sync(0xFFFFFFFFu, kfast);
+        kfast_all = kfast_all && (__all_sync(0xFFFFFFFFu, hi0) || __all_sync(0xFFFFFFFFu, !hi0));
+        if (kfast_all) {
+            int b0 = d_base >> 5;
+            int off0 = b0 * 32 + gth * 8;
+            int off1 = off0 + 32;
+            if (!hi0) {
+                half2 ks00 = __half2half2(K_scales[kv0 * 8 + b0]);
+                half2 ks01 = __half2half2(K_scales[kv1 * 8 + b0]);
+                half2 ks10 = __half2half2(K_scales[kv0 * 8 + b0 + 1]);
+                half2 ks11 = __half2half2(K_scales[kv1 * 8 + b0 + 1]);
+                uint2 r00 = *reinterpret_cast<const uint2*>(K_cache + kv0 * 256 + off0);
+                uint2 r10 = *reinterpret_cast<const uint2*>(K_cache + kv1 * 256 + off0);
+                uint2 r01 = *reinterpret_cast<const uint2*>(K_cache + kv0 * 256 + off1);
+                uint2 r11 = *reinterpret_cast<const uint2*>(K_cache + kv1 * 256 + off1);
+                half2 kh0[4], kh1[4];
+                qsa_i8x4_to_half2(r00.x, kh0[0], kh0[1]);
+                qsa_i8x4_to_half2(r00.y, kh0[2], kh0[3]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) kh0[j] = __hmul2(kh0[j], ks00);
+                qsa_i8x4_to_half2(r10.x, kh1[0], kh1[1]);
+                qsa_i8x4_to_half2(r10.y, kh1[2], kh1[3]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) kh1[j] = __hmul2(kh1[j], ks01);
+                mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3],
+                    *reinterpret_cast<const uint32_t*>(&kh0[0]), *reinterpret_cast<const uint32_t*>(&kh1[0]),
+                    *reinterpret_cast<const uint32_t*>(&kh0[1]), *reinterpret_cast<const uint32_t*>(&kh1[1]),
+                    qreg[0], qreg[1]);
+                mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3],
+                    *reinterpret_cast<const uint32_t*>(&kh0[2]), *reinterpret_cast<const uint32_t*>(&kh1[2]),
+                    *reinterpret_cast<const uint32_t*>(&kh0[3]), *reinterpret_cast<const uint32_t*>(&kh1[3]),
+                    qreg[2], qreg[3]);
+                qsa_i8x4_to_half2(r01.x, kh0[0], kh0[1]);
+                qsa_i8x4_to_half2(r01.y, kh0[2], kh0[3]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) kh0[j] = __hmul2(kh0[j], ks10);
+                qsa_i8x4_to_half2(r11.x, kh1[0], kh1[1]);
+                qsa_i8x4_to_half2(r11.y, kh1[2], kh1[3]);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) kh1[j] = __hmul2(kh1[j], ks11);
+                mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3],
+                    *reinterpret_cast<const uint32_t*>(&kh0[0]), *reinterpret_cast<const uint32_t*>(&kh1[0]),
+                    *reinterpret_cast<const uint32_t*>(&kh0[1]), *reinterpret_cast<const uint32_t*>(&kh1[1]),
+                    qreg[4], qreg[5]);
+                mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3],
+                    *reinterpret_cast<const uint32_t*>(&kh0[2]), *reinterpret_cast<const uint32_t*>(&kh1[2]),
+                    *reinterpret_cast<const uint32_t*>(&kh0[3]), *reinterpret_cast<const uint32_t*>(&kh1[3]),
+                    qreg[6], qreg[7]);
+            } else {
+                int o00 = off0 >> 1, o01 = off1 >> 1;
+                half2 ks00 = __half2half2(K_scales_hi[kv0 * 8 + b0]);
+                half2 ks01 = __half2half2(K_scales_hi[kv1 * 8 + b0]);
+                half2 ks10 = __half2half2(K_scales_hi[kv0 * 8 + b0 + 1]);
+                half2 ks11 = __half2half2(K_scales_hi[kv1 * 8 + b0 + 1]);
+                uint32_t r00 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_cache_hi) + kv0 * 128 + o00);
+                uint32_t r10 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_cache_hi) + kv1 * 128 + o00);
+                uint32_t r01 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_cache_hi) + kv0 * 128 + o01);
+                uint32_t r11 = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(K_cache_hi) + kv1 * 128 + o01);
+                half2 kh0[4], kh1[4];
+                qsa_u4x8_to_half2(r00, kh0);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) kh0[j] = __hmul2(kh0[j], ks00);
+                qsa_u4x8_to_half2(r10, kh1);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) kh1[j] = __hmul2(kh1[j], ks01);
+                mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3],
+                    *reinterpret_cast<const uint32_t*>(&kh0[0]), *reinterpret_cast<const uint32_t*>(&kh1[0]),
+                    *reinterpret_cast<const uint32_t*>(&kh0[1]), *reinterpret_cast<const uint32_t*>(&kh1[1]),
+                    qreg[0], qreg[1]);
+                mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3],
+                    *reinterpret_cast<const uint32_t*>(&kh0[2]), *reinterpret_cast<const uint32_t*>(&kh1[2]),
+                    *reinterpret_cast<const uint32_t*>(&kh0[3]), *reinterpret_cast<const uint32_t*>(&kh1[3]),
+                    qreg[2], qreg[3]);
+                qsa_u4x8_to_half2(r01, kh0);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) kh0[j] = __hmul2(kh0[j], ks10);
+                qsa_u4x8_to_half2(r11, kh1);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) kh1[j] = __hmul2(kh1[j], ks11);
+                mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3],
+                    *reinterpret_cast<const uint32_t*>(&kh0[0]), *reinterpret_cast<const uint32_t*>(&kh1[0]),
+                    *reinterpret_cast<const uint32_t*>(&kh0[1]), *reinterpret_cast<const uint32_t*>(&kh1[1]),
+                    qreg[4], qreg[5]);
+                mma_m16n8k16_f16(sc[0], sc[1], sc[2], sc[3],
+                    *reinterpret_cast<const uint32_t*>(&kh0[2]), *reinterpret_cast<const uint32_t*>(&kh1[2]),
+                    *reinterpret_cast<const uint32_t*>(&kh0[3]), *reinterpret_cast<const uint32_t*>(&kh1[3]),
+                    qreg[6], qreg[7]);
+            }
+        } else {
         #pragma unroll
         for (int blk = 0; blk < 2; ++blk) {
             int block_idx = (d_base >> 5) + blk;
@@ -3046,6 +3195,7 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
                 *reinterpret_cast<const uint32_t*>(&kh0[3]), *reinterpret_cast<const uint32_t*>(&kh1[3]),
                 qreg[(kk + 1) * 2 + 0], qreg[(kk + 1) * 2 + 1]);
         }
+        }
         sS_part[wid][gid    ][2*gth+0] = sc[0]; sS_part[wid][gid    ][2*gth+1] = sc[1];
         sS_part[wid][gid + 8][2*gth+0] = sc[2]; sS_part[wid][gid + 8][2*gth+1] = sc[3];
         __syncthreads();
@@ -3080,16 +3230,16 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
         for (int im = 0; im < 4; ++im) {
             acc_o[im][0] *= al0; acc_o[im][1] *= al1;
             acc_o[im][2] *= al0; acc_o[im][3] *= al1;
-            int d0 = d_base + im * 16 + gid, d1 = d0 + 8;
-            int swx = (((wid * 2 + (im >> 1)) & 7) << 2);
-            half2 hv0 = sVp[gth][d0 ^ swx];
-            half2 hv1 = sVp[gth][d1 ^ swx];
-            half2 hv2 = sVp[gth + 4][d0 ^ swx];
-            half2 hv3 = sVp[gth + 4][d1 ^ swx];
-            uint32_t va0 = *reinterpret_cast<const uint32_t*>(&hv0);
-            uint32_t va1 = *reinterpret_cast<const uint32_t*>(&hv1);
-            uint32_t va2 = *reinterpret_cast<const uint32_t*>(&hv2);
-            uint32_t va3 = *reinterpret_cast<const uint32_t*>(&hv3);
+            int d0 = d_base + im * 16 + gid;
+            int pair0 = d0 >> 1;
+            int ksw = (pair0 >> 3) & 7;
+            int sw0 = pair0 ^ ksw;
+            int sw1 = (pair0 + 4) ^ ksw;
+            int off = (gid & 1) ? 8 : 0;
+            uint2 v0 = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(&sVp4[gth][sw0]) + off);
+            uint2 v1 = *reinterpret_cast<const uint2*>(reinterpret_cast<const uint8_t*>(&sVp4[gth][sw1]) + off);
+            uint32_t va0 = v0.x, va1 = v1.x;
+            uint32_t va2 = v0.y, va3 = v1.y;
             mma_m16n8k16_f16(acc_o[im][0], acc_o[im][1], acc_o[im][2], acc_o[im][3],
                 va0, va1, va2, va3, pb0, pb1);
         }

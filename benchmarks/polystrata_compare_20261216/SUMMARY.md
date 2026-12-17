@@ -474,3 +474,41 @@ Validation:
 - Fill/suffix IDs unchanged.
 - Receipts: `fix7_pair.log`, `fix7.log` (in this directory),
   `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp019).
+
+
+## Wave 7: attention load hoisting + packed V layout + MoE IQ2 sign decode (2026-12-17)
+
+1. **QSA prefill attention** (`k_qsa_gqa8_prefill_mixed_perm`, standalone 9.10 -> 7.93 ms/layer, -12.9%):
+   - Fast warp-uniform path (`__all_sync`) loads all four V rows (p and p+4) and all four K
+     blocks/rows before dequantizing, exposing memory-level parallelism; bit-exact fallback
+     handles partial/mixed chunks. Hoisted loads without changing arithmetic order.
+   - New `uint4 sVp4[4][130]` layout packs the two token pairs (p, p+4) for each dim pair
+     into one 16-byte entry with a conflict-free `pair ^ ((pair>>3)&7)` swizzle; PV reads drop
+     from 16 LDS.32 to 8 LDS.64 per iteration (writer remains 4x STS.128, conflict-free).
+   - `sS_part` stride 10 (from Wave 6 working-tree change).
+2. **MoE sign decode** (IQ2_XXS / IQ2_XS / IQ3_XXS stile4):
+   - Replaced `unpack_ksigns` + `__vcmpne4` sign-mask expansion (~14 inst/sign) with a direct
+     parity-adjusted nibble fed to `iq_sign4_apply_fused`; exhaustively verified byte-identical
+     over all 256x2 (v, wh) pairs and random grid words.
+   - Standalone bit-identical hashes: GU/DN IQ2_XXS 2.411/1.368 -> 2.311/1.293 ms;
+     IQ2_XS 3.119/1.653 -> 2.989/1.571; IQ3_XXS 2.446/1.337 -> 2.324/1.264.
+
+Final measurements (default flags, no profile):
+
+| Metric | exp019 (before) | exp020 (after) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.606 s / 5,644.9 tok/s | **4.539 s / 5,728.0 tok/s** |
+| Fill 55K TTFT / prefill | 5.499 s / 5,532.2 tok/s | **5.352 s / 5,684.3 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.623 s / 5,569.8 tok/s | **0.607 s / 5,721.1 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 0.698 s / 5,444.7 tok/s | **0.674 s / 5,638.4 tok/s** |
+| `qsa_attn` (26K suffix profile) | 101.0 ms | **84.5 ms** |
+| `moe_g0` (26K suffix profile) | 154.9 ms | **150.6 ms** |
+| Profile total | 626.6 ms | **609.1 ms** |
+
+Validation:
+- Gate A edge parity (`nospec == dflash2 == hybrid`, 7 lengths x16 on `iq2s_abl`): **0-diff PASS**
+  (`parity_after_opt7.log`, `parity_logs_after_opt7/`).
+- Long-output 1:1 parity: 3,072/3,072 tokens identical to PolyStrata
+  (`parity_long_after_opt7.log`, `ALL_1TO1: True`).
+- Fill/suffix IDs unchanged.
+- Receipts: `fix10_pair.log`, `fix10.log`; `experiments.tsv` (exp020).
