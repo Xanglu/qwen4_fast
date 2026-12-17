@@ -1332,7 +1332,8 @@ struct HybridCpuMoEPool {
     ) const {
         if (gtype != GGML_TYPE_IQ3_S && gtype != GGML_TYPE_IQ2_S &&
             gtype != GGML_TYPE_IQ2_XS && gtype != GGML_TYPE_IQ2_XXS &&
-            gtype != GGML_TYPE_IQ3_XXS) {
+            gtype != GGML_TYPE_IQ3_XXS && gtype != GGML_TYPE_IQ1_S &&
+            gtype != GGML_TYPE_IQ1_M) {
             stile_rows16_avx2(gtype, base, st0, kbx_beg, kbx_end, m, x_ptrs, xd_ptrs, xs_ptrs, acc);
             return;
         }
@@ -1586,6 +1587,160 @@ struct HybridCpuMoEPool {
             }
             for (int t = 0; t < m; ++t)
                 _mm512_storeu_ps(&acc[t][0], accv[t]);
+        } else if (gtype == GGML_TYPE_IQ1_S) {
+            const s8tc_stile_iq1_s* tiles = reinterpret_cast<const s8tc_stile_iq1_s*>(base) + st0;
+            const __m512i zero512 = _mm512_setzero_si512();
+            const __m512 zerof = _mm512_setzero_ps();
+            const __m512i m0f = _mm512_set1_epi32(0x0F0F0F0F);
+            const __m512i c7 = _mm512_set1_epi32(0x07070707);
+            const __m512i c9 = _mm512_set1_epi32(0x09090909);
+            const __m512i m_hi = _mm512_set1_epi32(0x8000);
+            const __m512i m_ff = _mm512_set1_epi32(0xFF);
+            const __m512i m7 = _mm512_set1_epi32(7);
+            __m512 accv[8];
+            for (int t = 0; t < m; ++t) accv[t] = zerof;
+            for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
+                const s8tc_stile_iq1_s& st = tiles[kbx];
+                const __m512 drv = _mm512_mul_ps(
+                    _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.d[0]))),
+                    _mm512_set1_ps(0.125f));
+                for (int sub8 = 0; sub8 < 8; ++sub8) {
+                    const int blk_k = kbx * 8 + sub8;
+                    const __m512i qhv = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.qh[sub8][0])));
+                    const __m512i qsv = _mm512_loadu_si512(reinterpret_cast<const void*>(&st.qs[sub8][0]));
+                    const __m512i scv = _mm512_and_si512(_mm512_srli_epi32(qhv, 12), m7);
+                    const __m512 scalev = _mm512_add_ps(
+                        _mm512_mul_ps(_mm512_cvtepi32_ps(scv), _mm512_set1_ps(2.0f)),
+                        _mm512_set1_ps(1.0f));
+                    const __m512 dwv = _mm512_mul_ps(drv, scalev);
+                    const __mmask16 dm = _mm512_test_epi32_mask(qhv, m_hi);
+                    const __m512i dvec = _mm512_mask_blend_epi32(dm, c7, c9);
+                    __m512i wv0, wv1, wv2, wv3, wv4, wv5, wv6, wv7;
+                    unsigned long long nm0, nm1, nm2, nm3, nm4, nm5, nm6, nm7;
+                    #define IQ1_DEC_L(L, WVLO, WVHI, NMLO, NMHI) do { \
+                        const __m512i idx = _mm512_or_si512( \
+                            _mm512_and_si512(_mm512_srli_epi32(qsv, 8 * (L)), m_ff), \
+                            _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(qhv, 3 * (L)), m7), 8)); \
+                        const __m512i g = _mm512_i32gather_epi32(idx, reinterpret_cast<const int*>(h_iq1s_grid_gpu), 4); \
+                        const __m512i nlo = _mm512_and_si512(g, m0f); \
+                        const __m512i wlo = _mm512_sub_epi8(_mm512_slli_epi32(nlo, 3), dvec); \
+                        NMLO = (unsigned long long)_mm512_movepi8_mask(wlo); \
+                        WVLO = _mm512_abs_epi8(wlo); \
+                        const __m512i nhi = _mm512_and_si512(_mm512_srli_epi32(g, 4), m0f); \
+                        const __m512i whi = _mm512_sub_epi8(_mm512_slli_epi32(nhi, 3), dvec); \
+                        NMHI = (unsigned long long)_mm512_movepi8_mask(whi); \
+                        WVHI = _mm512_abs_epi8(whi); \
+                    } while (0)
+                    IQ1_DEC_L(0, wv0, wv1, nm0, nm1);
+                    IQ1_DEC_L(1, wv2, wv3, nm2, nm3);
+                    IQ1_DEC_L(2, wv4, wv5, nm4, nm5);
+                    IQ1_DEC_L(3, wv6, wv7, nm6, nm7);
+                    #undef IQ1_DEC_L
+                    for (int t = 0; t < m; ++t) {
+                        const uint32_t* xw = reinterpret_cast<const uint32_t*>(x_ptrs[t][blk_k].qs);
+                        __m512i dotv = zero512;
+                        #define IQ1_DOT(J, WV, NM) do { \
+                            const __m512i xg = _mm512_set1_epi32((int)xw[J]); \
+                            const __m512i xs = _mm512_mask_sub_epi8(xg, (__mmask64)(NM), zero512, xg); \
+                            dotv = _mm512_dpbusd_epi32(dotv, (WV), xs); \
+                        } while (0)
+                        IQ1_DOT(0, wv0, nm0); IQ1_DOT(1, wv1, nm1);
+                        IQ1_DOT(2, wv2, nm2); IQ1_DOT(3, wv3, nm3);
+                        IQ1_DOT(4, wv4, nm4); IQ1_DOT(5, wv5, nm5);
+                        IQ1_DOT(6, wv6, nm6); IQ1_DOT(7, wv7, nm7);
+                        #undef IQ1_DOT
+                        const __m512 sc = _mm512_mul_ps(dwv, _mm512_set1_ps(xd_ptrs[t][blk_k]));
+                        accv[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dotv), sc, accv[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < m; ++t)
+                _mm512_storeu_ps(&acc[t][0], accv[t]);
+        } else if (gtype == GGML_TYPE_IQ1_M) {
+            const s8tc_stile_iq1_m* tiles = reinterpret_cast<const s8tc_stile_iq1_m*>(base) + st0;
+            const __m512i zero512 = _mm512_setzero_si512();
+            const __m512 zerof = _mm512_setzero_ps();
+            const __m512i m0f = _mm512_set1_epi32(0x0F0F0F0F);
+            const __m512i c7 = _mm512_set1_epi32(0x07070707);
+            const __m512i c9 = _mm512_set1_epi32(0x09090909);
+            const __m512i m_ff = _mm512_set1_epi32(0xFF);
+            const __m512i m7 = _mm512_set1_epi32(7);
+            const __m512i m8 = _mm512_set1_epi32(8);
+            const __m512i mf = _mm512_set1_epi32(0xF);
+            __m512 accv[8];
+            for (int t = 0; t < m; ++t) accv[t] = zerof;
+            for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
+                const s8tc_stile_iq1_m& st = tiles[kbx];
+                __m512i s0 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.sc[0][0])));
+                __m512i s1 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.sc[1][0])));
+                __m512i s2 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.sc[2][0])));
+                __m512i s3 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.sc[3][0])));
+                const __m512i du = _mm512_or_si512(
+                    _mm512_or_si512(_mm512_srli_epi32(s0, 12),
+                                    _mm512_and_si512(_mm512_srli_epi32(s1, 8), _mm512_set1_epi32(0xF0))),
+                    _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32(s2, 4), _mm512_set1_epi32(0xF00)),
+                                    _mm512_and_si512(s3, _mm512_set1_epi32(0xF000))));
+                const __m512 dbv = _mm512_mul_ps(
+                    _mm512_cvtph_ps(_mm512_cvtepi32_epi16(du)), _mm512_set1_ps(0.125f));
+                for (int sub8 = 0; sub8 < 8; ++sub8) {
+                    const int blk_k = kbx * 8 + sub8;
+                    const __m512i qhv = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.qh[sub8][0])));
+                    const __m512i qsv = _mm512_loadu_si512(reinterpret_cast<const void*>(&st.qs[sub8][0]));
+                    __m512i scraw = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.sc[sub8 >> 1][0])));
+                    if (sub8 & 1) scraw = _mm512_srli_epi32(scraw, 6);
+                    const __m512i sc0 = _mm512_and_si512(scraw, m7);
+                    const __m512i sc1 = _mm512_and_si512(_mm512_srli_epi32(scraw, 3), m7);
+                    const __m512 dw0v = _mm512_mul_ps(dbv, _mm512_add_ps(
+                        _mm512_mul_ps(_mm512_cvtepi32_ps(sc0), _mm512_set1_ps(2.0f)),
+                        _mm512_set1_ps(1.0f)));
+                    const __m512 dw1v = _mm512_mul_ps(dbv, _mm512_add_ps(
+                        _mm512_mul_ps(_mm512_cvtepi32_ps(sc1), _mm512_set1_ps(2.0f)),
+                        _mm512_set1_ps(1.0f)));
+                    __m512i wv0, wv1, wv2, wv3, wv4, wv5, wv6, wv7;
+                    unsigned long long nm0, nm1, nm2, nm3, nm4, nm5, nm6, nm7;
+                    #define IQ1M_DEC_L(L, WVLO, WVHI, NMLO, NMHI) do { \
+                        const __m512i nibv = _mm512_and_si512(_mm512_srli_epi32(qhv, 4 * (L)), mf); \
+                        const __m512i idx = _mm512_or_si512( \
+                            _mm512_and_si512(_mm512_srli_epi32(qsv, 8 * (L)), m_ff), \
+                            _mm512_slli_epi32(_mm512_and_si512(nibv, m7), 8)); \
+                        const __m512i g = _mm512_i32gather_epi32(idx, reinterpret_cast<const int*>(h_iq1s_grid_gpu), 4); \
+                        const __m512i dvec = _mm512_mask_blend_epi32(_mm512_test_epi32_mask(nibv, m8), c7, c9); \
+                        const __m512i nlo = _mm512_and_si512(g, m0f); \
+                        const __m512i wlo = _mm512_sub_epi8(_mm512_slli_epi32(nlo, 3), dvec); \
+                        NMLO = (unsigned long long)_mm512_movepi8_mask(wlo); \
+                        WVLO = _mm512_abs_epi8(wlo); \
+                        const __m512i nhi = _mm512_and_si512(_mm512_srli_epi32(g, 4), m0f); \
+                        const __m512i whi = _mm512_sub_epi8(_mm512_slli_epi32(nhi, 3), dvec); \
+                        NMHI = (unsigned long long)_mm512_movepi8_mask(whi); \
+                        WVHI = _mm512_abs_epi8(whi); \
+                    } while (0)
+                    IQ1M_DEC_L(0, wv0, wv1, nm0, nm1);
+                    IQ1M_DEC_L(1, wv2, wv3, nm2, nm3);
+                    IQ1M_DEC_L(2, wv4, wv5, nm4, nm5);
+                    IQ1M_DEC_L(3, wv6, wv7, nm6, nm7);
+                    #undef IQ1M_DEC_L
+                    for (int t = 0; t < m; ++t) {
+                        const uint32_t* xw = reinterpret_cast<const uint32_t*>(x_ptrs[t][blk_k].qs);
+                        __m512i dotA = zero512, dotB = zero512;
+                        #define IQ1M_DOT(J, WV, NM, ACC) do { \
+                            const __m512i xg = _mm512_set1_epi32((int)xw[J]); \
+                            const __m512i xs = _mm512_mask_sub_epi8(xg, (__mmask64)(NM), zero512, xg); \
+                            ACC = _mm512_dpbusd_epi32(ACC, (WV), xs); \
+                        } while (0)
+                        IQ1M_DOT(0, wv0, nm0, dotA); IQ1M_DOT(1, wv1, nm1, dotA);
+                        IQ1M_DOT(2, wv2, nm2, dotA); IQ1M_DOT(3, wv3, nm3, dotA);
+                        IQ1M_DOT(4, wv4, nm4, dotB); IQ1M_DOT(5, wv5, nm5, dotB);
+                        IQ1M_DOT(6, wv6, nm6, dotB); IQ1M_DOT(7, wv7, nm7, dotB);
+                        #undef IQ1M_DOT
+                        const __m512 inner = _mm512_fmadd_ps(
+                            _mm512_cvtepi32_ps(dotB), dw1v,
+                            _mm512_mul_ps(_mm512_cvtepi32_ps(dotA), dw0v));
+                        accv[t] = _mm512_fmadd_ps(inner, _mm512_set1_ps(xd_ptrs[t][blk_k]), accv[t]);
+                    }
+                }
+            }
+            for (int t = 0; t < m; ++t)
+                _mm512_storeu_ps(&acc[t][0], accv[t]);
         } else { // GGML_TYPE_IQ3_XXS
             const s8tc_stile_iq3_xxs* tiles = reinterpret_cast<const s8tc_stile_iq3_xxs*>(base) + st0;
             const __m512i zero512 = _mm512_setzero_si512();
@@ -1661,12 +1816,15 @@ struct HybridCpuMoEPool {
         float acc[8][16]
     ) const {
 #if defined(__x86_64__) || defined(_M_X64)
-        if (gtype == GGML_TYPE_IQ1_S || gtype == GGML_TYPE_IQ1_M) {
-            stile_rows16_scalar(gtype, base, st0, kbx_beg, kbx_end, m, x_ptrs, xd_ptrs, xs_ptrs, acc);
+        if (use_avx512 && (gtype == GGML_TYPE_IQ1_S || gtype == GGML_TYPE_IQ1_M ||
+                           gtype == GGML_TYPE_IQ3_S || gtype == GGML_TYPE_IQ2_S ||
+                           gtype == GGML_TYPE_IQ3_XXS || gtype == GGML_TYPE_IQ2_XXS ||
+                           gtype == GGML_TYPE_IQ2_XS)) {
+            stile_rows16_avx512(gtype, base, st0, kbx_beg, kbx_end, m, x_ptrs, xd_ptrs, xs_ptrs, acc);
             return;
         }
-        if (use_avx512 && (gtype == GGML_TYPE_IQ3_S || gtype == GGML_TYPE_IQ2_S || gtype == GGML_TYPE_IQ3_XXS || gtype == GGML_TYPE_IQ2_XXS || gtype == GGML_TYPE_IQ2_XS)) {
-            stile_rows16_avx512(gtype, base, st0, kbx_beg, kbx_end, m, x_ptrs, xd_ptrs, xs_ptrs, acc);
+        if (gtype == GGML_TYPE_IQ1_S || gtype == GGML_TYPE_IQ1_M) {
+            stile_rows16_scalar(gtype, base, st0, kbx_beg, kbx_end, m, x_ptrs, xd_ptrs, xs_ptrs, acc);
             return;
         }
         if (use_avx2) {
@@ -2421,13 +2579,18 @@ struct HybridCpuMoEPool {
             const int start = slot->cold_off[ce];
             run_phase1_block(ce, blk, &inter_q8[(size_t)start * 16].b,
                              (int)(16 * sizeof(PaddedQ8)), (int)sizeof(PaddedQ8));
+            exp_p1_done[ce].v.fetch_add(1, std::memory_order_acq_rel);
         }
-        p1_arrived.fetch_add(1, std::memory_order_acq_rel);
-        while (p1_arrived.load(std::memory_order_acquire) < nt) cpu_pause();
 
         constexpr int kP2StRows = 4;               // 64 output rows per work unit
         constexpr int kP2Units  = 128 / kP2StRows; // 32 units per expert
         const int total_p2 = n_ce * kP2Units;
+        alignas(64) block_q8_1 loc_q8[8][16];
+        float id_buf[8][16], is_buf[8][16];
+        const block_q8_1* x_ptrs[8];
+        const float* xd_ptrs[8];
+        const float* xs_ptrs[8];
+        int last_ce = -1;
         for (;;) {
             const int u = next_p2.fetch_add(1, std::memory_order_relaxed);
             if (u >= total_p2) break;
@@ -2437,21 +2600,20 @@ struct HybridCpuMoEPool {
             const int start = slot->cold_off[ce];
             const int cnt   = slot->cold_off[ce + 1] - start;
             if (cnt <= 0) continue;
-            alignas(64) block_q8_1 loc_q8[8][16];
-            float id_buf[8][16], is_buf[8][16];
-            const block_q8_1* x_ptrs[8];
-            const float* xd_ptrs[8];
-            const float* xs_ptrs[8];
-            for (int i = 0; i < cnt; ++i) {
-                for (int k = 0; k < 16; ++k) {
-                    loc_q8[i][k] = inter_q8[(size_t)(start + i) * 16 + k].b;
-                    const half* hp = reinterpret_cast<const half*>(&loc_q8[i][k].ds);
-                    id_buf[i][k] = h_fp16_to_f32(hp[0]);
-                    is_buf[i][k] = h_fp16_to_f32(hp[1]);
+            if (ce != last_ce) {
+                while (exp_p1_done[ce].v.load(std::memory_order_acquire) < 16) cpu_pause();
+                for (int i = 0; i < cnt; ++i) {
+                    for (int k = 0; k < 16; ++k) {
+                        loc_q8[i][k] = inter_q8[(size_t)(start + i) * 16 + k].b;
+                        const half* hp = reinterpret_cast<const half*>(&loc_q8[i][k].ds);
+                        id_buf[i][k] = h_fp16_to_f32(hp[0]);
+                        is_buf[i][k] = h_fp16_to_f32(hp[1]);
+                    }
+                    x_ptrs[i]  = loc_q8[i];
+                    xd_ptrs[i] = id_buf[i];
+                    xs_ptrs[i] = is_buf[i];
                 }
-                x_ptrs[i]  = loc_q8[i];
-                xd_ptrs[i] = id_buf[i];
-                xs_ptrs[i] = is_buf[i];
+                last_ce = ce;
             }
             run_phase2_range(ce, sr0, sr1, x_ptrs, xd_ptrs, xs_ptrs);
         }
@@ -2489,6 +2651,7 @@ struct HybridCpuMoEPool {
         cur_n_ce = n_ce;
         job_prefill_accum = host_job;
         next_p1.store(0, std::memory_order_relaxed);
+        for (int i = 0; i < n_ce; ++i) exp_p1_done[i].v.store(0, std::memory_order_relaxed);
         p1_arrived.store(0, std::memory_order_relaxed);
         next_p2.store(0, std::memory_order_relaxed);
         uint32_t next_ep = work_epoch.load(std::memory_order_relaxed) + 1u;
@@ -2762,9 +2925,7 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_hybrid_iq(
     //     (staged on `stream_copy` via 16 persistent blocks CONCURRENTLY with HOT VRAM!)
     //   - Remaining ~(100 - gpu_cold_pct)% single-token cold experts -> CPU AVX2 pool (100% hidden behind PCIe!)
     int n_cpu_target = s_cold_tot;
-    if (layer_id == 1) {
-        n_cpu_target = 0;  // layer 1 gate/up uses raw IQ1_M on CPU (much slower than stile types)
-    } else if (s_cold_tot >= uva_cold_min) {
+    if (s_cold_tot >= uva_cold_min) {
         if (gpu_cold_pct >= 100)     n_cpu_target = 0;
         else if (gpu_cold_pct <= 0)  n_cpu_target = s_cold_tot;
         else                         n_cpu_target = max(1, (s_cold_tot * (100 - gpu_cold_pct) + 50) / 100);
@@ -2901,6 +3062,7 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_hybrid_iq(
         int nc = s_cold_act;
         if (nc > 0) {
             uint32_t seq = d_seq_ctr[0] + 1u;
+            if (seq == 0u) seq = 1u;  // 0 is the no-cold sentinel
             d_seq_ctr[0] = seq;
             d_expected_seq[0]      = seq;
             d_expected_seq[1]      = (uint32_t)s_cold_pairs;
@@ -2919,6 +3081,7 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_hybrid_iq(
     }
 }
 
+template<int UNROLL>
 __global__ void __launch_bounds__(256) k_stage_uva_cold_iq(
     const uint8_t* const* __restrict__ orig_exp_ptrs,
     const int* __restrict__ gpu_cold_ids,
@@ -2936,9 +3099,15 @@ __global__ void __launch_bounds__(256) k_stage_uva_cold_iq(
         int e = gpu_cold_ids[s];
         const uint4* __restrict__ src = reinterpret_cast<const uint4*>(orig_exp_ptrs[e]);
         uint4* __restrict__ dst       = reinterpret_cast<uint4*>(stage_buf + (size_t)s * blob_stride);
-        for (int i = base_i; i < n_u4; i += stride) {
-            dst[i] = src[i];
+        int i = base_i;
+        for (; i + (UNROLL - 1) * stride < n_u4; i += UNROLL * stride) {
+            uint4 v[UNROLL];
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) v[u] = src[i + u * stride];
+            #pragma unroll
+            for (int u = 0; u < UNROLL; ++u) dst[i + u * stride] = v[u];
         }
+        for (; i < n_u4; i += stride) dst[i] = src[i];
     }
 }
 

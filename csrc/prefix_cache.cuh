@@ -127,6 +127,21 @@ struct HybridPrefixCacheT {
     uint64_t clock_tick = 0;
     bool enabled = false;
 
+    // Optional single-slot device mirror of the most recently saved checkpoint.
+    // Avoids the ~73 MiB pinned H2D restore on the next cached turn; the host
+    // blob is flushed lazily on a side stream so it never blocks prompt TTFT.
+    bool gpu_mirror_enabled = false;
+    uint8_t* d_mirror = nullptr;
+    size_t d_mirror_bytes = 0;
+    int mirror_slot = -1;
+    bool host_dirty = false;
+    bool host_flush_pending = false;
+    cudaStream_t d2h_stream = nullptr;
+    cudaEvent_t ev_mirror_ready = nullptr;
+    cudaEvent_t ev_host_flush = nullptr;
+
+    void enable_gpu_mirror() { gpu_mirror_enabled = true; }
+
     static size_t align64(size_t n) { return (n + 63ULL) & ~63ULL; }
 
     void init(int num_slots, bool with_dflash) {
@@ -165,9 +180,37 @@ struct HybridPrefixCacheT {
             fprintf(stderr, "HybridPrefixCache initialized: %zu slots x %.1f MiB = %.1f MiB pinned RAM\n",
                    slots.size(), mb_each, mb_each * (double)slots.size());
         }
+        if (enabled && gpu_mirror_enabled) {
+            size_t bytes = slots[0].blob_bytes;
+            if (cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev_mirror_ready, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&ev_host_flush, cudaEventDisableTiming) == cudaSuccess &&
+                cudaMalloc(&d_mirror, bytes) == cudaSuccess) {
+                d_mirror_bytes = bytes;
+                fprintf(stderr, "HybridPrefixCache GPU mirror: %.1f MiB VRAM (latest-slot D2D restore)\n",
+                        (double)bytes / (1024.0 * 1024.0));
+            } else {
+                cudaGetLastError();
+                if (ev_host_flush) { cudaEventDestroy(ev_host_flush); ev_host_flush = nullptr; }
+                if (ev_mirror_ready) { cudaEventDestroy(ev_mirror_ready); ev_mirror_ready = nullptr; }
+                if (d2h_stream) { cudaStreamDestroy(d2h_stream); d2h_stream = nullptr; }
+                if (d_mirror) { cudaFree(d_mirror); d_mirror = nullptr; }
+                d_mirror_bytes = 0;
+            }
+        }
     }
 
     void destroy() {
+        if (d2h_stream && host_flush_pending) {
+            cudaStreamSynchronize(d2h_stream);
+        }
+        host_flush_pending = false;
+        host_dirty = false;
+        mirror_slot = -1;
+        if (d_mirror) { cudaFree(d_mirror); d_mirror = nullptr; d_mirror_bytes = 0; }
+        if (ev_host_flush) { cudaEventDestroy(ev_host_flush); ev_host_flush = nullptr; }
+        if (ev_mirror_ready) { cudaEventDestroy(ev_mirror_ready); ev_mirror_ready = nullptr; }
+        if (d2h_stream) { cudaStreamDestroy(d2h_stream); d2h_stream = nullptr; }
         for (auto& s : slots) {
             if (s.h_blob) {
                 cudaError_t rc = cudaFreeHost(s.h_blob);
@@ -238,6 +281,108 @@ struct HybridPrefixCacheT {
         return victim;
     }
 
+    void copy_live_to_blob(
+        uint8_t* blob,
+        float* const* d_gdn_state,
+        GdnConvT* const* d_gdn_conv_state,
+        const __nv_bfloat16* d_ple_conv_state,
+        const int64_t* d_ple_prev,
+        __nv_bfloat16* const* d_idx_tail,
+        __nv_bfloat16* const* d_df_k_cache,
+        __nv_bfloat16* const* d_df_v_cache,
+        bool copy_df,
+        cudaStream_t stream,
+        cudaMemcpyKind kind
+    ) const {
+        const Slot& L = slots[0];
+        for (int i = 0; i < 30; ++i) {
+            CUDA_CHECK(cudaMemcpyAsync(blob + L.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
+                            d_gdn_state[i], GDN_STATE_BYTES, kind, stream));
+            CUDA_CHECK(cudaMemcpyAsync(blob + L.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
+                            d_gdn_conv_state[i], GDN_CONV_BYTES, kind, stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(blob + L.off_ple_conv, d_ple_conv_state, PLE_CONV_BYTES, kind, stream));
+        CUDA_CHECK(cudaMemcpyAsync(blob + L.off_ple_prev, d_ple_prev, PLE_PREV_BYTES, kind, stream));
+        if (d_idx_tail) {
+            for (int q = 0; q < NUM_QSA; ++q) {
+                if (d_idx_tail[q]) {
+                    CUDA_CHECK(cudaMemcpyAsync(blob + L.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
+                                    d_idx_tail[q], IDX_TAIL_BYTES, kind, stream));
+                }
+            }
+        }
+        if (copy_df && d_df_k_cache && d_df_v_cache) {
+            for (int l = 0; l < DF_LAYERS; ++l) {
+                if (d_df_k_cache[l]) {
+                    CUDA_CHECK(cudaMemcpyAsync(blob + L.off_df_k + (size_t)l * DF_KV_BYTES,
+                                    d_df_k_cache[l], DF_KV_BYTES, kind, stream));
+                }
+                if (d_df_v_cache[l]) {
+                    CUDA_CHECK(cudaMemcpyAsync(blob + L.off_df_v + (size_t)l * DF_KV_BYTES,
+                                    d_df_v_cache[l], DF_KV_BYTES, kind, stream));
+                }
+            }
+        }
+    }
+
+    void copy_blob_to_live(
+        const uint8_t* blob,
+        float* const* d_gdn_state,
+        GdnConvT* const* d_gdn_conv_state,
+        __nv_bfloat16* d_ple_conv_state,
+        int64_t* d_ple_prev,
+        __nv_bfloat16* const* d_idx_tail,
+        __nv_bfloat16* const* d_df_k_cache,
+        __nv_bfloat16* const* d_df_v_cache,
+        bool copy_df,
+        cudaStream_t stream,
+        cudaMemcpyKind kind
+    ) const {
+        const Slot& L = slots[0];
+        for (int i = 0; i < 30; ++i) {
+            CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], blob + L.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
+                            GDN_STATE_BYTES, kind, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state[i], blob + L.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
+                            GDN_CONV_BYTES, kind, stream));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, blob + L.off_ple_conv, PLE_CONV_BYTES, kind, stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, blob + L.off_ple_prev, PLE_PREV_BYTES, kind, stream));
+        if (d_idx_tail) {
+            for (int q = 0; q < NUM_QSA; ++q) {
+                if (d_idx_tail[q]) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_idx_tail[q], blob + L.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
+                                    IDX_TAIL_BYTES, kind, stream));
+                }
+            }
+        }
+        if (copy_df && d_df_k_cache && d_df_v_cache) {
+            for (int l = 0; l < DF_LAYERS; ++l) {
+                if (d_df_k_cache[l]) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_df_k_cache[l], blob + L.off_df_k + (size_t)l * DF_KV_BYTES,
+                                    DF_KV_BYTES, kind, stream));
+                }
+                if (d_df_v_cache[l]) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_df_v_cache[l], blob + L.off_df_v + (size_t)l * DF_KV_BYTES,
+                                    DF_KV_BYTES, kind, stream));
+                }
+            }
+        }
+    }
+
+    void launch_host_flush(const Slot& s) {
+        CUDA_CHECK(cudaStreamWaitEvent(d2h_stream, ev_mirror_ready, 0));
+        CUDA_CHECK(cudaMemcpyAsync(s.h_blob, d_mirror, s.blob_bytes, cudaMemcpyDeviceToHost, d2h_stream));
+        CUDA_CHECK(cudaEventRecord(ev_host_flush, d2h_stream));
+        host_flush_pending = true;
+    }
+
+    // Start the background pinned-host flush once sampling/TTFT is already complete.
+    void kick_host_flush() {
+        if (!d_mirror || !host_dirty || host_flush_pending) return;
+        if (mirror_slot < 0 || slots[mirror_slot].pos <= 0) { host_dirty = false; return; }
+        launch_host_flush(slots[mirror_slot]);
+    }
+
     void save_checkpoint(
         int pos,
         const int64_t* tokens_ptr,
@@ -253,6 +398,19 @@ struct HybridPrefixCacheT {
         bool allow_unaligned = false
     ) {
         if (!enabled || pos <= 0 || (!allow_unaligned && (pos & 63) != 0)) return;
+        if (d_mirror) {
+            if (host_flush_pending) {
+                CUDA_CHECK(cudaEventSynchronize(ev_host_flush));
+                host_flush_pending = false;
+                host_dirty = false;
+            }
+            if (mirror_slot >= 0 && host_dirty && slots[mirror_slot].pos > 0) {
+                launch_host_flush(slots[mirror_slot]);
+                CUDA_CHECK(cudaEventSynchronize(ev_host_flush));
+                host_flush_pending = false;
+            }
+            host_dirty = false;
+        }
         int idx = choose_victim_slot(pos);
         Slot& s = slots[idx];
         s.pos = pos;
@@ -260,33 +418,18 @@ struct HybridPrefixCacheT {
         s.has_df = has_dflash && (s.off_df_k > 0 || s.off_df_v > 0);
         s.prefix_ids.assign(tokens_ptr, tokens_ptr + pos);
 
-        for (int i = 0; i < 30; ++i) {
-            CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
-                            d_gdn_state[i], GDN_STATE_BYTES, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
-                            d_gdn_conv_state[i], GDN_CONV_BYTES, cudaMemcpyDeviceToHost, stream));
-        }
-        CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_ple_conv, d_ple_conv_state, PLE_CONV_BYTES, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_ple_prev, d_ple_prev, PLE_PREV_BYTES, cudaMemcpyDeviceToHost, stream));
-        if (d_idx_tail) {
-            for (int q = 0; q < NUM_QSA; ++q) {
-                if (d_idx_tail[q]) {
-                    CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
-                                    d_idx_tail[q], IDX_TAIL_BYTES, cudaMemcpyDeviceToHost, stream));
-                }
-            }
-        }
-        if (has_dflash && s.has_df && d_df_k_cache && d_df_v_cache) {
-            for (int l = 0; l < DF_LAYERS; ++l) {
-                if (d_df_k_cache[l]) {
-                    CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
-                                    d_df_k_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream));
-                }
-                if (d_df_v_cache[l]) {
-                    CUDA_CHECK(cudaMemcpyAsync(s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
-                                    d_df_v_cache[l], DF_KV_BYTES, cudaMemcpyDeviceToHost, stream));
-                }
-            }
+        const bool copy_df = has_dflash && s.has_df;
+        if (d_mirror) {
+            copy_live_to_blob(d_mirror, d_gdn_state, d_gdn_conv_state, d_ple_conv_state,
+                              d_ple_prev, d_idx_tail, d_df_k_cache, d_df_v_cache, copy_df,
+                              stream, cudaMemcpyDeviceToDevice);
+            mirror_slot = idx;
+            host_dirty = true;
+            CUDA_CHECK(cudaEventRecord(ev_mirror_ready, stream));
+        } else {
+            copy_live_to_blob(s.h_blob, d_gdn_state, d_gdn_conv_state, d_ple_conv_state,
+                              d_ple_prev, d_idx_tail, d_df_k_cache, d_df_v_cache, copy_df,
+                              stream, cudaMemcpyDeviceToHost);
         }
     }
 
@@ -304,34 +447,16 @@ struct HybridPrefixCacheT {
     ) {
         Slot& s = slots[slot_idx];
         s.stamp = ++clock_tick;
-        for (int i = 0; i < 30; ++i) {
-            CUDA_CHECK(cudaMemcpyAsync(d_gdn_state[i], s.h_blob + s.off_gdn_state + (size_t)i * GDN_STATE_BYTES,
-                            GDN_STATE_BYTES, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_gdn_conv_state[i], s.h_blob + s.off_gdn_conv + (size_t)i * GDN_CONV_BYTES,
-                            GDN_CONV_BYTES, cudaMemcpyHostToDevice, stream));
+        const bool copy_df = has_dflash && s.has_df;
+        if (d_mirror && mirror_slot == slot_idx) {
+            copy_blob_to_live(d_mirror, d_gdn_state, d_gdn_conv_state, d_ple_conv_state,
+                              d_ple_prev, d_idx_tail, d_df_k_cache, d_df_v_cache, copy_df,
+                              stream, cudaMemcpyDeviceToDevice);
+            return s.pos;
         }
-        CUDA_CHECK(cudaMemcpyAsync(d_ple_conv_state, s.h_blob + s.off_ple_conv, PLE_CONV_BYTES, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d_ple_prev, s.h_blob + s.off_ple_prev, PLE_PREV_BYTES, cudaMemcpyHostToDevice, stream));
-        if (d_idx_tail) {
-            for (int q = 0; q < NUM_QSA; ++q) {
-                if (d_idx_tail[q]) {
-                    CUDA_CHECK(cudaMemcpyAsync(d_idx_tail[q], s.h_blob + s.off_idx_tail + (size_t)q * IDX_TAIL_BYTES,
-                                    IDX_TAIL_BYTES, cudaMemcpyHostToDevice, stream));
-                }
-            }
-        }
-        if (has_dflash && s.has_df && d_df_k_cache && d_df_v_cache) {
-            for (int l = 0; l < DF_LAYERS; ++l) {
-                if (d_df_k_cache[l]) {
-                    CUDA_CHECK(cudaMemcpyAsync(d_df_k_cache[l], s.h_blob + s.off_df_k + (size_t)l * DF_KV_BYTES,
-                                    DF_KV_BYTES, cudaMemcpyHostToDevice, stream));
-                }
-                if (d_df_v_cache[l]) {
-                    CUDA_CHECK(cudaMemcpyAsync(d_df_v_cache[l], s.h_blob + s.off_df_v + (size_t)l * DF_KV_BYTES,
-                                    DF_KV_BYTES, cudaMemcpyHostToDevice, stream));
-                }
-            }
-        }
+        copy_blob_to_live(s.h_blob, d_gdn_state, d_gdn_conv_state, d_ple_conv_state,
+                          d_ple_prev, d_idx_tail, d_df_k_cache, d_df_v_cache, copy_df,
+                          stream, cudaMemcpyHostToDevice);
         return s.pos;
     }
 };

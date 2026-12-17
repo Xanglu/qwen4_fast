@@ -17,7 +17,7 @@ To run this mixed-quant GGUF we added native `GGML_TYPE_IQ1_S` support for GPU s
 verify/T1 dot kernels, dequantizers and CPU AVX2/scalar expert paths, plus dispatcher/packer support.
 Bench args: `--kv int4 --mode hybrid --pf-chunk 4096 --vram-reserve-mb 768 --max-seq 262144 --ple-io direct`
 (no `--expert-profile`; round-robin start + adaptive cache). Env: `QWEN4_CPU_SHARE=0`, `QWEN4_SCHED_SPIN=1`,
-`QWEN4_CPU_THREADS=8`, `QWEN4_MAIN_CPU=15`, `QWEN4_MAIN_PRIO=2`, `QWEN4_KV_POOL_SETS=0`,
+`QWEN4_CPU_THREADS=8`, `QWEN4_MAIN_CPU=15`, `QWEN4_MAIN_PRIO=2`, `QWEN4_KV_POOL_SETS=2048` (KV page cache active; see Wave 11),
 `QWEN4_GPU_COLD_PCT=50`, `QWEN4_ADAPT_EARLY_SWAPS=192`, `QWEN4_ADAPT_EARLY_PERIOD=1`,
 `QWEN4_ADAPT_SWAPS=64`, `QWEN4_ADAPT_LATE_PERIOD=1`. Drafter: existing `dflash2_q4.q4iq` (Q4_0 DFlash2).
 Resident experts: 3058/10240 (29.9% VRAM = 2.80 GiB; 9.39 GiB host pinned); Ready VRAM used 7.50/8.00 GiB (0.50 free).
@@ -603,3 +603,29 @@ Validation:
 Validation: Gate A edge parity 0-diff PASS; long 1:1 parity 3072/3072 ALL_1TO1 True
 (`parity_after_opt10.log`, `parity_long_after_opt10.log`, `parity_logs_after_opt10/`).
 Receipts: `fix17_pair.log`, `fix17.log`; `experiments.tsv` (exp023).
+
+
+## Wave 11: Decode CPU AVX-512 IQ1 + KV page cache enable + VRAM policy/staging (2026-12-17)
+
+Uncommitted batch completing the PP pass plus the decode pass:
+
+- **Prefill/PP**: indexer score float2 epilogue + topk v9 (`s_bins[16384]`, `s_whist[8][256]`, warp-prefix two-pass) + pair score layout + RoPE float2 table + GDN prep paired staging + vectorized save_halo + parallel PLE conv; MoE IQ2_XS/IQ2_S integer weighted-sum scale trick; `CUDA_MODULE_LOADING=EAGER`; GPU prefix-cache mirror (latest slot 73 MiB VRAM, D2D restore/save, lazy host flush); HC-up fused FP16 copy; GDN/indexer/MoE layout micro-optimizations.
+- **Decode**: AVX-512 exact CPU stile kernels for IQ1_S/IQ1_M (verified bit-exact vs scalar over random tiles/tokens); removed forced GPU staging of IQ1 layers; skip trailing adapt promotion after final generation step; enable KV page cache (4096 4-token pages/layer, 90 MiB) and keep it allocated across prefill; free prefill scratch during decode when KV pool is active (restores VRAM headroom under loaded Windows desktop/WDDM); coalesce non-phase scratch buffers into one slab; decode cold-expert staging kernel unrolled x4; CPU MoE pool phase-2 starts per-expert once its 16 gate/up blocks complete (no global phase barrier) and caches converted Q8 rows per expert; doorbell sequence wrap guard.
+
+Latest direct measurements (`fix66.log`, desktop GPU loaded ~0.8 GiB VRAM so PP is contention-limited; `fix61.log` clean-desktop PP):
+
+| Metric | fix61 (clean desktop PP, pre-VRAM-fix decode) | fix66 (latest binary, loaded desktop) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.384 s / 5,931.2 tok/s | 4.835 s / 5,378.0 tok/s |
+| Fill 55K TTFT / prefill | 5.105 s / 5,960.1 tok/s | 5.670 s / 5,365.3 tok/s |
+| Suffix 26K TTFT / fresh prefill | 0.581 s / 5,974.0 tok/s | 0.676 s / 5,139.5 tok/s |
+| Suffix 55K TTFT / fresh prefill | 0.638 s / 5,960.2 tok/s | 0.734 s / 5,173.6 tok/s |
+| Decode max-new8 @26K fill/suffix | 216.8 / 241.0 tok/s | **206.1 / 254.0 tok/s** |
+| Decode max-new8 @55K fill/suffix | 255.5 / 298.6 tok/s | **264.0 / 270.5 tok/s** |
+| Long-parity n=1024 decode | — | **371.3 / 376.5 / 365.4 tok/s** |
+
+Validation:
+- Gate A edge parity (`parity_edge_fix66.log`, 6 lengths x16 on `iq2s_abl`, pool on): **0-diff PASS**.
+- Long-output 1:1 parity: 3,072/3,072 tokens identical to PolyStrata (`parity_long_fix66.log`, `ALL_1TO1: True`).
+- Exact IDs unchanged (fill `271 727 1817 36040 74830 11 3136 20759`, suffix `427 303 7189 25 198 285 2702 1373`).
+- Receipts: `fix60.log`, `fix61.log`, `fix66.log`, `parity_edge_fix66.log`, `parity_long_fix66.log`, `parity_long_fix66_compare.log`; `experiments.tsv` (exp025).

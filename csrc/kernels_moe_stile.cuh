@@ -935,13 +935,14 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         int sg_lo = gth * 4, sg_hi = 16 + gth * 4;
         const uint32_t sel_lo = 0x4440u | (uint32_t)l_lo;
         const uint32_t sel_hi = 0x4440u | (uint32_t)(l_lo + 2);
+        float d0h = d0 * 0.125f, d1h = d1 * 0.125f;
         #pragma unroll 8
         for (int sub8 = 0; sub8 < 8; ++sub8) {
             uint32_t scb0 = (uint32_t)st->sc[sub8][gid], scb1 = (uint32_t)st->sc[sub8][gid + 8];
-            float ls0_0 = fmaf(__int2float_rn((int)(scb0 & 0x0Fu)), 0.25f, 0.125f);
-            float ls0_1 = fmaf(__int2float_rn((int)(scb0 >> 4)),   0.25f, 0.125f);
-            float ls1_0 = fmaf(__int2float_rn((int)(scb1 & 0x0Fu)), 0.25f, 0.125f);
-            float ls1_1 = fmaf(__int2float_rn((int)(scb1 >> 4)),   0.25f, 0.125f);
+            int o0_0 = 1 + 2 * (int)(scb0 & 0x0Fu);
+            int o0_1 = 1 + 2 * (int)(scb0 >> 4);
+            int o1_0 = 1 + 2 * (int)(scb1 & 0x0Fu);
+            int o1_1 = 1 + 2 * (int)(scb1 >> 4);
             uint32_t qh0 = (uint32_t)st->qh[sub8][gid], qh1 = (uint32_t)st->qh[sub8][gid + 8];
             uint32_t sg0 = st->signs[sub8][gid], sg1 = st->signs[sub8][gid + 8];
             uint32_t q0  = st->q[sub8][gid], q1 = st->q[sub8][gid + 8];
@@ -966,10 +967,10 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
                 mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
                 mma_m16n8k16_s8(ih0,ih1,ih2,ih3, a2,a3, b1);
-                c[g][0] = fmaf(fmaf((float)ih0, ls0_1, (float)id0 * ls0_0), d0 * dx0, c[g][0]);
-                c[g][1] = fmaf(fmaf((float)ih1, ls0_1, (float)id1 * ls0_0), d0 * dx1, c[g][1]);
-                c[g][2] = fmaf(fmaf((float)ih2, ls1_1, (float)id2 * ls1_0), d1 * dx0, c[g][2]);
-                c[g][3] = fmaf(fmaf((float)ih3, ls1_1, (float)id3 * ls1_0), d1 * dx1, c[g][3]);
+                c[g][0] = fmaf(__int2float_rn(id0 * o0_0 + ih0 * o0_1), d0h * dx0, c[g][0]);
+                c[g][1] = fmaf(__int2float_rn(id1 * o0_0 + ih1 * o0_1), d0h * dx1, c[g][1]);
+                c[g][2] = fmaf(__int2float_rn(id2 * o1_0 + ih2 * o1_1), d1h * dx0, c[g][2]);
+                c[g][3] = fmaf(__int2float_rn(id3 * o1_0 + ih3 * o1_1), d1h * dx1, c[g][3]);
             
             }
         }
@@ -980,13 +981,14 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
         int l_lo = gth >> 1, wh = gth & 1;
         int q_sh = l_lo * 16;
         uint32_t smask = wh ? 0x80402010u : 0x08040201u;
+        float d0h = d0 * 0.125f, d1h = d1 * 0.125f;
         #pragma unroll 8
         for (int sub8 = 0; sub8 < 8; ++sub8) {
             uint8_t scb0 = st->sc[sub8][gid], scb1 = st->sc[sub8][gid + 8];
-            float ls0_0 = (0.5f + (float)(scb0 & 0x0Fu)) * 0.25f;
-            float ls0_1 = (0.5f + (float)(scb0 >> 4))    * 0.25f;
-            float ls1_0 = (0.5f + (float)(scb1 & 0x0Fu)) * 0.25f;
-            float ls1_1 = (0.5f + (float)(scb1 >> 4))    * 0.25f;
+            int o0_0 = 1 + 2 * (int)(scb0 & 0x0Fu);
+            int o0_1 = 1 + 2 * (int)(scb0 >> 4);
+            int o1_0 = 1 + 2 * (int)(scb1 & 0x0Fu);
+            int o1_1 = 1 + 2 * (int)(scb1 >> 4);
             uint64_t q0 = st->q[sub8][gid], q1 = st->q[sub8][gid + 8];
             uint32_t ql0 = (uint32_t)(q0 >> q_sh) & 0xFFFFu;
             uint32_t qh0 = (uint32_t)(q0 >> (q_sh + 32)) & 0xFFFFu;
@@ -1010,10 +1012,10 @@ __device__ __forceinline__ void stile_kbx_mma_4x8_smem(
                 int id0=0,id1=0,id2=0,id3=0, ih0=0,ih1=0,ih2=0,ih3=0;
                 mma_m16n8k16_s8(id0,id1,id2,id3, a0,a1, b0);
                 mma_m16n8k16_s8(ih0,ih1,ih2,ih3, a2,a3, b1);
-                c[g][0] = fmaf(fmaf((float)ih0, ls0_1, (float)id0 * ls0_0), d0 * dx0, c[g][0]);
-                c[g][1] = fmaf(fmaf((float)ih1, ls0_1, (float)id1 * ls0_0), d0 * dx1, c[g][1]);
-                c[g][2] = fmaf(fmaf((float)ih2, ls1_1, (float)id2 * ls1_0), d1 * dx0, c[g][2]);
-                c[g][3] = fmaf(fmaf((float)ih3, ls1_1, (float)id3 * ls1_0), d1 * dx1, c[g][3]);
+                c[g][0] = fmaf(__int2float_rn(id0 * o0_0 + ih0 * o0_1), d0h * dx0, c[g][0]);
+                c[g][1] = fmaf(__int2float_rn(id1 * o0_0 + ih1 * o0_1), d0h * dx1, c[g][1]);
+                c[g][2] = fmaf(__int2float_rn(id2 * o1_0 + ih2 * o1_1), d1h * dx0, c[g][2]);
+                c[g][3] = fmaf(__int2float_rn(id3 * o1_0 + ih3 * o1_1), d1h * dx1, c[g][3]);
             
             }
         }

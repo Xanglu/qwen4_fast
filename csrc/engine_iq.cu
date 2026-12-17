@@ -1151,6 +1151,7 @@ struct Qwen4IQEngine {
     float*  d_idx_q_sc = nullptr;
     float*  d_qsa_scores = nullptr; // [max_b_scores, max_groups]
     float*  d_qsa_lmax = nullptr;   // [idx_batch, 512] partial max per score warp
+    float*  d_rope_tbl = nullptr;   // [max_rows, 32, 2] float sin/cos table per prefill chunk
     int*    d_qsa_topk   = nullptr; // [pf_chunk, 512]
     float *d_part_O = nullptr, *d_part_m = nullptr, *d_part_l = nullptr;
 
@@ -1171,6 +1172,8 @@ struct Qwen4IQEngine {
     // Prefill cuBLAS workspace: W [12288, 2048] (48 MiB) + A_f16 [C, 4096] (8 MiB for 114-TFLOPS FP16-TC prefill!)
     __nv_bfloat16* d_pf_W_bf16 = nullptr;
     half* d_pf_A_f16 = nullptr;
+    __nv_bfloat16* d_sh_W_bf16 = nullptr;   // dedicated shared-expert FP16 dequant scratch (overlaps router GEMM)
+    __nv_bfloat16* sh_w_override = nullptr;
 
     // Wave 4.5 Chunk-64 Schur-Complement WY Gated DeltaNet prefill workspace (~37.6 MiB at C=1024, 0 MiB on 12GB!)
     __nv_bfloat16 *d_wy_W = nullptr, *d_wy_U = nullptr, *d_wy_Q = nullptr, *d_wy_K = nullptr, *d_wy_Mqk = nullptr;
@@ -1298,35 +1301,49 @@ struct Qwen4IQEngine {
         S.allocs.clear();
         S.C = C;
         S.allocated = true;
-#define ALLOC_SC(field, type, bytes) do { \
-            type ptr_ = nullptr; \
-            CUDA_CHECK(cudaMalloc(&ptr_, (bytes))); \
-            S.p.field = ptr_; \
-            S.allocs.push_back(ptr_); \
+        // Coalesce all non-phase buffers into one slab so scratch set
+        // free/realloc costs two cudaMalloc/cudaFree calls instead of ~16.
+        const size_t score_rows = big_set ? (size_t)idx_batch : (size_t)std::max(1, max_verify_T);
+        const size_t tap_rows = (size_t)std::max(1, std::min(C, DF_SLIDING_WIN));
+        const size_t sz_hyper       = align256((size_t)C * HC_DIM * sizeof(__nv_bfloat16));
+        const size_t sz_normed      = align256((size_t)C * HC_DIM * sizeof(__nv_bfloat16));
+        const size_t sz_hc_inj      = align256((size_t)C * 264 * sizeof(float));
+        const size_t sz_hc_down     = align256((size_t)C * 256 * sizeof(__nv_bfloat16));
+        const size_t sz_mixed       = align256((size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16));
+        const size_t sz_inj_w       = align256((size_t)C * 4 * sizeof(float));
+        const size_t sz_q8_2048     = align256((size_t)C * 64 * sizeof(block_q8_1));
+        const size_t sz_block_out   = align256((size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16));
+        const size_t sz_qsa_scores  = align256(score_rows * (size_t)max_groups * sizeof(float));
+        const size_t sz_pf_W        = big_set ? align256((size_t)12288 * 2048 * sizeof(__nv_bfloat16)) : 0;
+        const size_t sz_pf_A        = (big_set && wy_enabled) ? align256((size_t)C * 4096 * sizeof(half)) : 0;
+        const size_t sz_df_taps     = has_dflash ? align256(tap_rows * 10240 * sizeof(__nv_bfloat16)) : 0;
+        const size_t sz_df_h        = has_dflash ? align256(tap_rows * 2048 * sizeof(__nv_bfloat16)) : 0;
+        const size_t sz_df_kv       = has_dflash ? align256(tap_rows * 512 * sizeof(__nv_bfloat16)) : 0;
+        const size_t slab_total = sz_hyper + sz_normed + sz_hc_inj + sz_hc_down +
+            sz_mixed + sz_inj_w + sz_q8_2048 + sz_block_out + sz_qsa_scores +
+            sz_pf_W + sz_pf_A + sz_df_taps + sz_df_h + sz_df_kv;
+        uint8_t* slab = nullptr;
+        if (slab_total > 0) CUDA_CHECK(cudaMalloc(&slab, slab_total));
+        size_t so = 0;
+#define CARVE_SC(field, type, sz) do { \
+            S.p.field = reinterpret_cast<type>(slab + so); so += (sz); \
         } while (0)
-        ALLOC_SC(hyper, __nv_bfloat16*, (size_t)C * HC_DIM * sizeof(__nv_bfloat16));
-        ALLOC_SC(normed, __nv_bfloat16*, (size_t)C * HC_DIM * sizeof(__nv_bfloat16));
-        ALLOC_SC(hc_down_inj_f32, float*, (size_t)C * 264 * sizeof(float));
-        ALLOC_SC(hc_down, __nv_bfloat16*, (size_t)C * 256 * sizeof(__nv_bfloat16));
-        ALLOC_SC(mixed, __nv_bfloat16*, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16));
-        ALLOC_SC(inj_w, float*, (size_t)C * 4 * sizeof(float));
-        ALLOC_SC(q8_2048, block_q8_1*, (size_t)C * 64 * sizeof(block_q8_1));
-        ALLOC_SC(block_out, __nv_bfloat16*, (size_t)C * HIDDEN_SIZE * sizeof(__nv_bfloat16));
-        size_t score_rows = big_set ? (size_t)idx_batch : (size_t)std::max(1, max_verify_T);
-        ALLOC_SC(qsa_scores, float*, score_rows * (size_t)max_groups * sizeof(float));
-        if (big_set) {
-            ALLOC_SC(pf_W_bf16, __nv_bfloat16*, (size_t)12288 * 2048 * sizeof(__nv_bfloat16));
-            if (wy_enabled) ALLOC_SC(pf_A_f16, half*, (size_t)C * 4096 * sizeof(half));
-        }
-        if (has_dflash) {
-            // Prefill only commits the last DF_SLIDING_WIN tokens of each chunk into
-            // the DFlash2 context cache; keep only that window instead of C rows.
-            size_t tap_rows = (size_t)std::max(1, std::min(C, DF_SLIDING_WIN));
-            ALLOC_SC(df_taps, __nv_bfloat16*, tap_rows * 10240 * sizeof(__nv_bfloat16));
-            ALLOC_SC(df_ctx_h, __nv_bfloat16*, tap_rows * 2048 * sizeof(__nv_bfloat16));
-            ALLOC_SC(df_ctx_kv, __nv_bfloat16*, tap_rows * 512 * sizeof(__nv_bfloat16));
-        }
-#undef ALLOC_SC
+        CARVE_SC(hyper, __nv_bfloat16*, sz_hyper);
+        CARVE_SC(normed, __nv_bfloat16*, sz_normed);
+        CARVE_SC(hc_down_inj_f32, float*, sz_hc_inj);
+        CARVE_SC(hc_down, __nv_bfloat16*, sz_hc_down);
+        CARVE_SC(mixed, __nv_bfloat16*, sz_mixed);
+        CARVE_SC(inj_w, float*, sz_inj_w);
+        CARVE_SC(q8_2048, block_q8_1*, sz_q8_2048);
+        CARVE_SC(block_out, __nv_bfloat16*, sz_block_out);
+        CARVE_SC(qsa_scores, float*, sz_qsa_scores);
+        if (sz_pf_W > 0) CARVE_SC(pf_W_bf16, __nv_bfloat16*, sz_pf_W);
+        if (sz_pf_A > 0) CARVE_SC(pf_A_f16, half*, sz_pf_A);
+        if (sz_df_taps > 0) CARVE_SC(df_taps, __nv_bfloat16*, sz_df_taps);
+        if (sz_df_h > 0) CARVE_SC(df_ctx_h, __nv_bfloat16*, sz_df_h);
+        if (sz_df_kv > 0) CARVE_SC(df_ctx_kv, __nv_bfloat16*, sz_df_kv);
+        if (slab != nullptr) S.allocs.push_back(slab);
+#undef CARVE_SC
 
         size_t max_part_slots = std::max<size_t>((size_t)max_verify_T * 16 * 16, (size_t)C * 16);
         size_t C_pad_sz = ((size_t)C + 63) / 64 * 64;
@@ -1597,7 +1614,10 @@ struct Qwen4IQEngine {
 
     void ensure_prefill_scratch() {
         if (!pf_scratch.allocated) {
-            release_kv_pool();
+            size_t fr = 0, tt = 0;
+            if (cudaMemGetInfo(&fr, &tt) == cudaSuccess && fr < (760ULL << 20)) {
+                release_kv_pool();
+            }
             alloc_scratch_set(pf_scratch, pf_chunk, true);
         }
         apply_scratch(pf_scratch.p);
@@ -1610,6 +1630,10 @@ struct Qwen4IQEngine {
         apply_scratch(dec_scratch.p);
         if (!(keep_pf_scratch && kv_pool_sets <= 0)) free_scratch_set(pf_scratch);
         ensure_kv_pool();
+        if (d_kv_tags != nullptr) {
+            const size_t tag_bytes = (size_t)NUM_QSA_LAYERS * (size_t)kv_pool_slots * sizeof(int32_t);
+            CUDA_CHECK(cudaMemsetAsync(d_kv_tags, 0xFF, tag_bytes, stream));
+        }
         size_t fr = 0, tt = 0;
         if (cudaMemGetInfo(&fr, &tt) == cudaSuccess) {
             fprintf(stderr, "[qwen4_fast_iq] Decode scratch active: VRAM free %.2f / %.2f GiB\n",
@@ -1635,6 +1659,7 @@ struct Qwen4IQEngine {
         const half* X_half_in = nullptr
     ) {
         cudaStream_t st = (st_override != nullptr) ? st_override : stream;
+        __nv_bfloat16* const W_buf = sh_w_override ? sh_w_override : d_pf_W_bf16;
         bool use_exact = exact_verify || (B <= 64);
         if (W.gtype == GGML_TYPE_BF16 && use_exact) {
             if (W.N <= 128 && (W.K & 7) == 0) {
@@ -1771,7 +1796,7 @@ struct Qwen4IQEngine {
             }
             int n_tiles = (W.N + 15) >> 4;
             int total_w = n_tiles * (W.K >> 5);
-            half* W_h = reinterpret_cast<half*>(d_pf_W_bf16);
+            half* W_h = reinterpret_cast<half*>(W_buf);
             #define CALL_DQ_S8H(GT) k_dequant_s8tc_to_half<GT><<<(total_w + 3) / 4, 128, 0, st>>>(W.ptr, W_h, W.N, W.K)
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8H);
             #undef CALL_DQ_S8H
@@ -1802,27 +1827,27 @@ struct Qwen4IQEngine {
             W_bf = reinterpret_cast<const __nv_bfloat16*>(W.ptr);
         } else if (W.gtype == GGML_TYPE_F32) {
             size_t nw = (size_t)W.N * W.K;
-            k_f32_to_bf16<<<(nw + 1023) / 1024, 256, 0, st>>>(reinterpret_cast<const float*>(W.ptr), d_pf_W_bf16, nw);
-            W_bf = d_pf_W_bf16;
+            k_f32_to_bf16<<<(nw + 1023) / 1024, 256, 0, st>>>(reinterpret_cast<const float*>(W.ptr), W_buf, nw);
+            W_bf = W_buf;
         } else if (W.is_s8tc) {
             // Pad hc_down_inj N=260 -> 264 (multiple of 8) so cuBLAS hits BF16 Tensor Cores (3x faster!)
             if (W.N == 260 && out_f32) N_eff = 264;
             int n_tiles = (W.N + 15) >> 4;
             int total_w = n_tiles * (W.K >> 5);
-            #define CALL_DQ_S8BF(GT) k_dequant_s8tc_to_bf16<GT><<<(total_w + 3) / 4, 128, 0, st>>>(W.ptr, d_pf_W_bf16, W.N, W.K, N_eff)
+            #define CALL_DQ_S8BF(GT) k_dequant_s8tc_to_bf16<GT><<<(total_w + 3) / 4, 128, 0, st>>>(W.ptr, W_buf, W.N, W.K, N_eff)
             DISPATCH_S8TC_TYPE(W.gtype, CALL_DQ_S8BF);
             #undef CALL_DQ_S8BF
-            W_bf = d_pf_W_bf16;
+            W_bf = W_buf;
         } else {
             int total_sb = W.N * (W.K >> 8);
             int dq_g = (total_sb + 3) / 4;
-            half* W_h = reinterpret_cast<half*>(d_pf_W_bf16);
+            half* W_h = reinterpret_cast<half*>(W_buf);
             #define CALL_DQ(GT) k_dequant_mat_to_half<GT><<<dq_g, 128, 0, st>>>(W.ptr, W_h, W.N, W.K, W.row_bytes)
             DISPATCH_GGML_TYPE(W.gtype, CALL_DQ);
             #undef CALL_DQ
             size_t nw = (size_t)W.N * W.K;
-            k_half_to_bf16_inplace<<<(nw + 1023) / 1024, 256, 0, st>>>(d_pf_W_bf16, nw);
-            W_bf = d_pf_W_bf16;
+            k_half_to_bf16_inplace<<<(nw + 1023) / 1024, 256, 0, st>>>(W_buf, nw);
+            W_bf = W_buf;
         }
 
         float alpha = 1.0f, beta = 0.0f;
@@ -1857,6 +1882,7 @@ struct Qwen4IQEngine {
     ) {
         CUDA_CHECK(cudaStreamCreate(&stream));
         CUDA_CHECK(cudaMalloc(&d_qsa_lmax, (size_t)128 * 512 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_rope_tbl, (size_t)8192 * 32 * 2 * sizeof(float)));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_aux, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_copy, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_adapt, cudaStreamNonBlocking));
@@ -2813,6 +2839,10 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaMemset(d_kv_tags_slots, 0, NUM_QSA_LAYERS * sizeof(void*)));
             }
         }
+        {
+            const char* pme = std::getenv("QWEN4_PREFIX_GPU_MIRROR");
+            if (!(pme && pme[0] == '0')) prefix_cache.enable_gpu_mirror();
+        }
         prefix_cache.init(prefix_cache_slots, has_dflash);
         reset_state();
         capture_graphs();
@@ -3133,6 +3163,7 @@ struct Qwen4IQEngine {
         alloc_scratch_set(pf_scratch, C, true);
         alloc_scratch_set(dec_scratch, std::max(1, max_verify_T), false);
         apply_scratch(pf_scratch.p);
+        CUDA_CHECK(cudaMalloc(&d_sh_W_bf16, (size_t)2048 * 2048 * sizeof(__nv_bfloat16)));
 
         CUDA_CHECK(cudaMalloc(&d_lm_part_v, (size_t)max_verify_T * 512 * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_lm_part_i, (size_t)max_verify_T * 512 * sizeof(int)));
@@ -3591,6 +3622,12 @@ struct Qwen4IQEngine {
         // Prefill path (!is_verify && B > 64) uses 114-TFLOPS FP16-TC cuBLAS + Chunk-64 WY + 64-tok INT8-TC MoE!
         bool exact_path    = (is_verify || B <= 64);
         bool need_dense_q8 = exact_path;
+        const bool use_rope_tbl = (!exact_path && !is_verify && !use_tree_spec && pos_ptr == nullptr &&
+                                   B > 64 && B <= 8192 && d_rope_tbl != nullptr);
+        if (use_rope_tbl) {
+            int n_rt = B * 32;
+            k_qsa_rope_table_iq<<<(n_rt + 127) / 128, 128, 0, stream>>>(d_rope_tbl, pos_imm, B);
+        }
         const TreeSpecIQ* ts = (use_tree_spec && is_verify && B <= 8) ? d_tree_spec : nullptr;
         static const int prof_skip = []() { const char* e = std::getenv("QWEN4_PROF_SKIP"); return e ? std::atoi(e) : 0; }();
         const bool skip_attn   = (prof_skip & 1) != 0;
@@ -3662,7 +3699,8 @@ struct Qwen4IQEngine {
         };
 
         // Wave 7: Fused 80x HC Up + Mix + Q8_1 (eliminates 80 launches + 20 MB/step d_hc_up!)
-        auto run_hc_up_mix = [&](const GMat& W_up, block_q8_1* q8_out, bool split_out = false) {
+        auto run_hc_up_mix = [&](const GMat& W_up, block_q8_1* q8_out, bool split_out = false, half* mixed_half_out = nullptr) -> bool {
+            bool wrote_half = false;
             const bool do_split_out = split_out && !exact_path && q8_out != nullptr &&
                 W_up.is_s8tc && W_up.N == HC_DIM && W_up.K == HC_LOW_RANK && d_moe_inter_q8 != nullptr;
             int8_t* split_qs = do_split_out ? reinterpret_cast<int8_t*>(q8_out) : nullptr;
@@ -3685,7 +3723,7 @@ struct Qwen4IQEngine {
                     const char* e = std::getenv("QWEN4_HC_UP_MODE");
                     return e ? std::atoi(e) : 0;
                 }();
-                if (pf_hc_um_mode == 1 && W_up.gtype == GGML_TYPE_Q8_0) {
+                if (pf_hc_um_mode == 1 && W_up.gtype == GGML_TYPE_Q8_0 && mixed_half_out == nullptr) {
                     const int n_batches = (B + 15) >> 4;
                     static const int pf_hc_um_seg = []() {
                         const char* e = std::getenv("QWEN4_HC_UP_SEG");
@@ -3704,17 +3742,18 @@ struct Qwen4IQEngine {
                     return (v == 8) ? 8 : ((v == 4) ? 4 : 2);
                 }();
                 #define CALL_HC_UM_PF2(GT) k_hc_up_mix_q8_fused<GT, 2, true><<<dim3((B + 15) / 16, 64), 256, 0, stream>>>( \
-                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds)
+                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds, mixed_half_out)
                 #define CALL_HC_UM_PF4(GT) k_hc_up_mix_q8_fused<GT, 4, true><<<dim3((B + 31) / 32, 64), 256, 0, stream>>>( \
-                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds)
+                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds, mixed_half_out)
                 #define CALL_HC_UM_PF8(GT) k_hc_up_mix_q8_fused<GT, 8, true><<<dim3((B + 63) / 64, 64), 256, 0, stream>>>( \
-                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds)
+                    W_up.ptr, reinterpret_cast<const block_q8_1*>(d_moe_inter_q8), reinterpret_cast<const half*>(d_normed), d_mixed, do_split_out ? nullptr : q8_out, B, split_qs, split_ds, mixed_half_out)
                 if      (pf_hc_um_bt == 8) { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF8); }
                 else if (pf_hc_um_bt == 4) { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF4); }
                 else                       { DISPATCH_S8TC_TYPE(W_up.gtype, CALL_HC_UM_PF2); }
                 #undef CALL_HC_UM_PF2
                 #undef CALL_HC_UM_PF4
                 #undef CALL_HC_UM_PF8
+                wrote_half = (mixed_half_out != nullptr);
                 }
             } else if (!exact_path && W_up.is_s8tc && W_up.K <= 4096 && d_pf_A_f16 != nullptr) {
                 matmul_hc_up_f16(W_up, B);
@@ -3725,6 +3764,7 @@ struct Qwen4IQEngine {
                 if (B <= 32) k_hc_mix_finalize_q8<<<dim3(B, 4), 64, 0, stream>>>(d_normed, d_hc_up, d_mixed, q8_out);
                 else         k_hc_mix_finalize_q8<<<B, 256, 0, stream>>>(d_normed, d_hc_up, d_mixed, q8_out);
             }
+            return wrote_half;
         };
 
         std::vector<int> h_cpu_tok_buf, h_cpu_slot_buf;
@@ -3797,8 +3837,13 @@ struct Qwen4IQEngine {
                 k_grouped_rmsnorm_2048_iq<<<dim3(B, 4), 256, 0, stream>>>(d_hyper, w_ple_nq, d_ple_qn, nullptr);
                 __nv_bfloat16* ple_gvn_buf = (is_verify || d_ple_gvn_pf == nullptr) ? d_ple_gvn : d_ple_gvn_pf;
                 k_ple_gate_streams_iq<<<dim3(B, 4), 256, 0, stream>>>(d_ple_kn, d_ple_qn, d_ple_v, w_ple_nc, d_ple_gv, ple_gvn_buf);
-                k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(
-                    d_hyper, d_ple_gv, ple_gvn_buf, w_ple_conv, d_ple_conv_state, B, is_verify ? 0 : B, ts, nullptr);
+                if (!is_verify && ts == nullptr && B >= 64) {
+                    k_ple_dilated_conv_add_prefill_iq<<<dim3(32, (B + 63) / 64), 256, 0, stream>>>(
+                        d_hyper, d_ple_gv, ple_gvn_buf, w_ple_conv, d_ple_conv_state, B, 64);
+                } else {
+                    k_ple_dilated_conv_add_iq<<<32, 256, 0, stream>>>(
+                        d_hyper, d_ple_gv, ple_gvn_buf, w_ple_conv, d_ple_conv_state, B, is_verify ? 0 : B, ts, nullptr);
+                }
                 if (!is_verify) {
                     k_ple_prev_commit_iq<<<1, 32, 0, stream>>>(d_ple_prev, d_tok_ids, B, nullptr);
                 }
@@ -3812,7 +3857,13 @@ struct Qwen4IQEngine {
             pf_mark("ple");
             run_hc_down_inj(lw.ahc_down_inj);
             pf_mark("hc_attn_down");
-            run_hc_up_mix(lw.ahc_up, need_dense_q8 ? d_q8_2048 : nullptr);
+            static const bool pf_hc_half_on = []() {
+                const char* e = std::getenv("QWEN4_HC_HALF");
+                return !(e && e[0] == '0');
+            }();
+            const bool attn_hc_need_half = (pf_hc_half_on && !exact_path && l % 4 == 3 && d_pf_A_f16 != nullptr);
+            bool attn_hc_half_ready = run_hc_up_mix(lw.ahc_up, need_dense_q8 ? d_q8_2048 : nullptr,
+                                                    false, attn_hc_need_half ? d_pf_A_f16 : nullptr);
             pf_mark("hc_attn_up");
 
             // Capture DFlash2 target taps at layers {20, 24, 28, 32, 36}!
@@ -3868,7 +3919,7 @@ struct Qwen4IQEngine {
                     // Wave 4.5: Chunk-64 Schur-Complement WY Gated DeltaNet Prefill (53ms -> ~15ms!)
                     int n_ch  = (B + 63) / 64;
                     int C_pad = n_ch * 64;
-                    k_pf_gdn_conv1d_save_halo_iq<<<dim3(64, n_ch + 1), 128, 0, stream>>>(
+                    k_pf_gdn_conv1d_save_halo_iq<<<dim3((GDN_QKV_DIM + 511) / 512, n_ch + 1), 128, 0, stream>>>(
                         reinterpret_cast<const half*>(qkvz_buf), d_gdn_conv_state[gi], d_wy_halo, B, n_ch);
                     k_pf_gdn_conv1d_silu_par_iq<<<dim3(32, n_ch), 128, 0, stream>>>(
                         reinterpret_cast<half*>(qkvz_buf), lw.gdn_conv, d_wy_halo, d_gdn_conv_state[gi], B, n_ch);
@@ -3939,8 +3990,10 @@ struct Qwen4IQEngine {
                         lw.attn_k.K == lw.attn_q.K && lw.attn_v.K == lw.attn_q.K && lw.attn_idx_qk.K == lw.attn_q.K;
                     const half* qsa_a_half = nullptr;
                     if (qsa_reuse_a) {
-                        size_t n_a = (size_t)B * lw.attn_q.K;
-                        k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, stream>>>(d_mixed, d_pf_A_f16, n_a);
+                        if (!attn_hc_half_ready) {
+                            size_t n_a = (size_t)B * lw.attn_q.K;
+                            k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, stream>>>(d_mixed, d_pf_A_f16, n_a);
+                        }
                         qsa_a_half = d_pf_A_f16;
                     }
                     matmul_iq(lw.attn_q,      d_mixed, d_q8_2048, d_q_raw, B, false, false, exact_path, nullptr, attn_q_half, qsa_a_half);
@@ -3964,7 +4017,7 @@ struct Qwen4IQEngine {
                     pos_ptr, pos_imm, kv_mode, ts, \
                     ts ? d_idx_spec_k_s8 : nullptr, ts ? d_idx_spec_k_sc : nullptr, \
                     d_k_cache_hi[qi], d_v_cache_hi[qi], d_k_scales_hi[qi], d_v_scales_hi[qi], kv_vram_cap, \
-                    kv_prefix_i8 ? 1 : 0, use_perm_k ? d_k_perm : nullptr)
+                    kv_prefix_i8 ? 1 : 0, use_perm_k ? d_k_perm : nullptr, use_rope_tbl ? d_rope_tbl : nullptr)
                 if (attn_q_half) { LAUNCH_QKV_ROPE(true); }
                 else             { LAUNCH_QKV_ROPE(false); }
                 #undef LAUNCH_QKV_ROPE
@@ -4145,25 +4198,28 @@ struct Qwen4IQEngine {
             // FFN Hyper-Connection Input Mix (always emit d_q8_2048 for MoE_GU!)
             run_hc_down_inj(lw.mhc_down_inj);
             pf_mark("hc_ffn_down");
-            run_hc_up_mix(lw.mhc_up, d_q8_2048, !exact_path);
+            const bool pf_sh_half = (!exact_path && gtype_supports_moe_stile(lw.dn_type) &&
+                lw.moe_sh_g.is_s8tc && lw.moe_sh_u.is_s8tc && lw.moe_sh_d.is_s8tc &&
+                lw.moe_sh_g.K <= 4096 && lw.moe_sh_u.K <= 4096 && lw.moe_sh_d.K <= 4096 &&
+                d_pf_A_f16 != nullptr);
+            bool ffn_hc_half_ready = run_hc_up_mix(lw.mhc_up, d_q8_2048, !exact_path,
+                                                   (pf_hc_half_on && pf_sh_half) ? d_pf_A_f16 : nullptr);
 
             pf_mark("hc_in");
             sec_mark(stream);
             // Wave 7/9: Overlap Shared Expert on stream_aux concurrently behind Router + MoE!
             // Prefill also overlaps shared expert matmuls with MoE compute (cuBLAS handle is
             // temporarily bound to stream_aux and the prefill scratch is unused by MoE kernels).
-            const bool pf_sh_half = (!exact_path && gtype_supports_moe_stile(lw.dn_type) &&
-                lw.moe_sh_g.is_s8tc && lw.moe_sh_u.is_s8tc && lw.moe_sh_d.is_s8tc &&
-                lw.moe_sh_g.K <= 4096 && lw.moe_sh_u.K <= 4096 && lw.moe_sh_d.K <= 4096 &&
-                d_pf_A_f16 != nullptr);
             bool par_shared = !skip_shared &&
                 ((exact_path && (B <= 8 || lw.moe_sh_d.is_s8tc)) ||
                  (!exact_path && B > 64 && !skip_moe));
             auto launch_shared_expert = [&](cudaStream_t sh_st) {
                 k_sh_gate_dot_f32<<<B, 256, 0, sh_st>>>(lw.moe_sh_gate, d_mixed, d_sh_gate_f32);
                 if (pf_sh_half) {
-                    size_t n_a = (size_t)B * HIDDEN_SIZE;
-                    k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, sh_st>>>(d_mixed, d_pf_A_f16, n_a);
+                    if (!ffn_hc_half_ready) {
+                        size_t n_a = (size_t)B * HIDDEN_SIZE;
+                        k_bf16_to_half<<<(n_a + 1023) / 1024, 256, 0, sh_st>>>(d_mixed, d_pf_A_f16, n_a);
+                    }
                     matmul_iq(lw.moe_sh_g, d_mixed, d_q8_2048, d_sh_g, B, false, false, false, sh_st, true, d_pf_A_f16);
                     matmul_iq(lw.moe_sh_u, d_mixed, d_q8_2048, d_sh_u, B, false, false, false, sh_st, true, d_pf_A_f16);
                     k_swiglu_512_half_to_half<<<dim3(B, 16), 32, 0, sh_st>>>(
@@ -4208,6 +4264,17 @@ struct Qwen4IQEngine {
                 }
             }
 
+            if (!skip_shared && !exact_path && par_shared) {
+                CUDA_CHECK(cudaEventRecord(ev_fork, stream));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
+                CUBLAS_CHECK(cublasSetStream(cublas_h, stream_aux));
+                sh_w_override = d_sh_W_bf16;
+                launch_shared_expert(stream_aux);
+                sh_w_override = nullptr;
+                CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
+                CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
+            }
+
             bool moe_part8_half = false;
             if (!skip_moe) {
             // MoE Router (F32) -> Wave 8/9 Fused Top-8 Softmax + Group Sort (or Hybrid GPU+CPU Doorbell on <=12GB!)
@@ -4236,8 +4303,27 @@ struct Qwen4IQEngine {
                     int v = e ? std::atoi(e) : 5;
                     return std::max(1, std::min(32, v));
                 }();
-                if (!skip_dma) k_stage_uva_cold_iq<<<dec_stage_blocks, 256, 0, stream_copy>>>(
-                    lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                static const int dec_stage_unroll = []() {
+                    const char* e = std::getenv("QWEN4_STAGE_UNROLL");
+                    int v = e ? std::atoi(e) : 4;
+                    if (v != 1 && v != 2 && v != 8) v = 4;
+                    return v;
+                }();
+                if (!skip_dma) {
+                    if (dec_stage_unroll == 1) {
+                        k_stage_uva_cold_iq<1><<<dec_stage_blocks, 256, 0, stream_copy>>>(
+                            lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                    } else if (dec_stage_unroll == 2) {
+                        k_stage_uva_cold_iq<2><<<dec_stage_blocks, 256, 0, stream_copy>>>(
+                            lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                    } else if (dec_stage_unroll == 8) {
+                        k_stage_uva_cold_iq<8><<<dec_stage_blocks, 256, 0, stream_copy>>>(
+                            lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                    } else {
+                        k_stage_uva_cold_iq<4><<<dec_stage_blocks, 256, 0, stream_copy>>>(
+                            lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                    }
+                }
                 CUDA_CHECK(cudaEventRecord(ev_stage_join, stream_copy));
             } else if (use_fused_rg) {
                 k_router_topk8_group_b8_iq<<<1, 256, 0, stream>>>(
@@ -4255,14 +4341,7 @@ struct Qwen4IQEngine {
             }
 
             sec_mark(stream);
-            if (!skip_shared && !exact_path && par_shared) {
-                CUDA_CHECK(cudaEventRecord(ev_fork, stream));
-                CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
-                CUBLAS_CHECK(cublasSetStream(cublas_h, stream_aux));
-                launch_shared_expert(stream_aux);
-                CUBLAS_CHECK(cublasSetStream(cublas_h, stream));
-                CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
-            }
+            // (Shared expert for prefill was launched earlier, overlapping the router GEMM.)
             // MoE Routed Experts (Unified Hot-VRAM / Wave 9 Hybrid CPU+DMA!)
             if (exact_path && B == 1 && !use_stile_gu && !use_stile_dn && !use_hybrid_dec) {
                 #define CALL_MOE_GU_T1(GT) k_moe_gu_silu_q8_t1<GT><<<dim3(8, 16), 256, 0, stream>>>(lw.d_exp_ptrs, d_topk_ids, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
@@ -5333,6 +5412,14 @@ struct Qwen4IQEngine {
         }
         ensure_prefill_scratch();
         const double pft_scratch = pft_on ? now_sec() : 0.0;
+        cudaEvent_t pfb_r0 = nullptr, pfb_r1 = nullptr;
+        std::vector<std::pair<cudaEvent_t,cudaEvent_t>> pfb_commits, pfb_saves;
+        cudaEvent_t pfb_s0 = nullptr, pfb_p1 = nullptr;
+        if (pft_on) {
+            cudaEventCreate(&pfb_r0); cudaEventCreate(&pfb_r1);
+            cudaEventCreate(&pfb_s0); cudaEventCreate(&pfb_p1);
+            cudaEventRecord(pfb_r0, stream);
+        }
         int N = (int)ids.size();
         pf_last_reused = 0;
         pf_last_prefilled = 0;
@@ -5369,6 +5456,7 @@ struct Qwen4IQEngine {
         } else {
             reset_state();
         }
+        if (pft_on) cudaEventRecord(pfb_r1, stream);
         if (prof_prelude) pf_mark("pf_restore");
         if (ple_debug) {
             ple_pf = {};
@@ -5464,17 +5552,22 @@ struct Qwen4IQEngine {
                 // Commit the chunk tail from the windowed tap buffer (last min(B, DF_SLIDING_WIN) rows).
                 int skip = std::max({0, df_win_start - p, B - DF_SLIDING_WIN});
                 int tap_off = (B > DF_SLIDING_WIN) ? (B - DF_SLIDING_WIN) : 0;
-                dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip - tap_off);
+                if (pft_on) { cudaEvent_t a=nullptr,b=nullptr; cudaEventCreate(&a); cudaEventCreate(&b); cudaEventRecord(a, stream); dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip - tap_off); cudaEventRecord(b, stream); pfb_commits.push_back({a,b}); }
+                else dflash2_commit_ctx(B - skip, nullptr, p + skip, nullptr, skip - tap_off);
             }
             cur_pos = p + B;
             if (prefix_cache.enabled && cur_pos == ckpt_target && cur_pos > start_pos) {
-                prefix_cache.save_checkpoint(
+                if (pft_on) { cudaEvent_t a=nullptr,b=nullptr; cudaEventCreate(&a); cudaEventCreate(&b); cudaEventRecord(a, stream); prefix_cache.save_checkpoint(
+                    cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
+                    d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream, ckpt_end); cudaEventRecord(b, stream); pfb_saves.push_back({a,b}); }
+                else prefix_cache.save_checkpoint(
                     cur_pos, ids.data(), d_gdn_state, d_gdn_conv_state, d_ple_conv_state, d_ple_prev,
                     d_idx_tail, d_df_k_cache, d_df_v_cache, has_dflash, stream, ckpt_end);
             }
         }
         pf_last_prefilled = (uint64_t)(N - start_pos);
         const double pft_loop = pft_on ? now_sec() : 0.0;
+        if (pft_on) cudaEventRecord(pfb_s0, stream);
         int64_t next_tok = 0;
         if (enable_sampling && sample_cfg.needs_topk() && rng != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(h_topk_v_pin, d_topk_v, q4_sample::SAMPLE_TOPK * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -5485,6 +5578,18 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMemcpyAsync(&next_tok, d_out_ids, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
+        if (pft_on) {
+            cudaEventRecord(pfb_p1, stream);
+            cudaEventSynchronize(pfb_p1);
+            float r_ms=0, c_ms=0, s_ms=0, p_ms=0;
+            cudaEventElapsedTime(&r_ms, pfb_r0, pfb_r1);
+            for (auto& pr : pfb_commits) { float x=0; cudaEventElapsedTime(&x, pr.first, pr.second); c_ms += x; cudaEventDestroy(pr.first); cudaEventDestroy(pr.second); }
+            for (auto& pr : pfb_saves)    { float x=0; cudaEventElapsedTime(&x, pr.first, pr.second); s_ms += x; cudaEventDestroy(pr.first); cudaEventDestroy(pr.second); }
+            cudaEventElapsedTime(&p_ms, pfb_s0, pfb_p1);
+            fprintf(stderr, "[PF-BREAK] restore=%.2f commit=%.2f save=%.2f sample_tail=%.2f ms\n", r_ms, c_ms, s_ms, p_ms);
+            cudaEventDestroy(pfb_r0); cudaEventDestroy(pfb_r1); cudaEventDestroy(pfb_s0); cudaEventDestroy(pfb_p1);
+        }
+        prefix_cache.kick_host_flush();
         if (hybrid_offload && pf_exact_hits_active) {
             pf_exact_hits_active = false;
             CUDA_CHECK(cudaMemcpy(h_pf_prompt_hits, d_step_exp_hits, sizeof(h_pf_prompt_hits),
@@ -6322,8 +6427,9 @@ struct Qwen4IQEngine {
             }
         }
         if (adapt_deferred) {
+            // No next draft launch to overlap: skip the trailing cache-swap promotion
+            // (pure latency tail on the final step; next prompt adapt rebuilds hot set).
             adapt_deferred = false;
-            maybe_adapt_vram_cache(adapt_def_swaps, adapt_def_decay, false, false);
         }
         if (adapt_dma_pending) {
             CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -6534,6 +6640,13 @@ static unsigned long long host_available_ram_bytes() {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // Load all CUDA/cuBLAS/cuBLASLt modules at context init instead of lazily on the
+    // first prefill GEMM shape (avoids 4-8 ms first-touch stalls inside prompt TTFT).
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+#endif
     std::string model_path   = "/root/models/qwen4_iq.q4iq";
     std::string ple_path     = "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
     std::string dflash_path  = "";

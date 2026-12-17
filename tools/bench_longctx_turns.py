@@ -105,7 +105,7 @@ def main():
     env.setdefault("QWEN4_CPU_THREADS", "8")
     env.setdefault("QWEN4_MAIN_CPU", "15")
     env.setdefault("QWEN4_MAIN_PRIO", "2")
-    env.setdefault("QWEN4_KV_POOL_SETS", "0")
+    env.setdefault("QWEN4_KV_POOL_SETS", "2048")
     env.setdefault("QWEN4_GPU_COLD_PCT", "50")
     env.setdefault("QWEN4_ADAPT_EARLY_SWAPS", "192")
     env.setdefault("QWEN4_ADAPT_EARLY_PERIOD", "1")

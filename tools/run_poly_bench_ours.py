@@ -46,7 +46,7 @@ def main():
     env["QWEN4_CPU_THREADS"] = "8"
     env["QWEN4_MAIN_CPU"] = "15"
     env["QWEN4_MAIN_PRIO"] = "2"
-    env["QWEN4_KV_POOL_SETS"] = "0"
+    env["QWEN4_KV_POOL_SETS"] = "2048"
     env["QWEN4_GPU_COLD_PCT"] = "50"
     env["QWEN4_ADAPT_EARLY_SWAPS"] = "192"
     env["QWEN4_ADAPT_EARLY_PERIOD"] = "1"
