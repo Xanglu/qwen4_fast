@@ -4988,6 +4988,11 @@ __device__ __forceinline__ void wy_st_f32(float* base, int row, int col, float v
     base[row * 64 + wy_swz_f(row, col)] = v;
 }
 
+__device__ __forceinline__ int st_perm_col16(int col) {
+    int p = (col & 15) >> 1;
+    int dp = ((p & 3) << 1) | (p >> 2);
+    return ((col >> 4) << 4) + dp * 2 + (col & 1);
+}
 __device__ __forceinline__ int wy_perm_dcol(int col) {
     int p = (col & 15) >> 1;
     int dp = ((p & 3) << 1) | (p >> 2);
@@ -5377,8 +5382,8 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
     __nv_bfloat16* __restrict__ core_out,
     int C, int C_pad, int n_chunks
 ) {
-    __shared__ alignas(16) __nv_bfloat16 s_S[2][16][136];
-    __shared__ alignas(16) __nv_bfloat16 s_Ut[2][16][72];
+    __shared__ alignas(16) __nv_bfloat16 s_S[2][16][144];
+    __shared__ alignas(16) __nv_bfloat16 s_Ut[2][16][80];
     __shared__ alignas(16) __nv_bfloat16 s_K[64][132];
 
     const int tid = threadIdx.x, wid = tid >> 5;
@@ -5403,8 +5408,11 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
         #pragma unroll
         for (int kt = 0; kt < 4; ++kt) {
             int kc = wid4 * 32 + kt * 8 + t4 * 2;
-            *reinterpret_cast<__nv_bfloat162*>(&s_S[vh_loc][grp][kc])     = __floats2bfloat162_rn(S[kt][0], S[kt][1]);
-            *reinterpret_cast<__nv_bfloat162*>(&s_S[vh_loc][grp + 8][kc]) = __floats2bfloat162_rn(S[kt][2], S[kt][3]);
+            int p_src = (kc & 15) >> 1;
+            int p_dst = ((p_src & 3) << 1) | (p_src >> 2);
+            int dkc = ((kc >> 4) << 4) + p_dst * 2;
+            *reinterpret_cast<__nv_bfloat162*>(&s_S[vh_loc][grp][dkc])     = __floats2bfloat162_rn(S[kt][0], S[kt][1]);
+            *reinterpret_cast<__nv_bfloat162*>(&s_S[vh_loc][grp + 8][dkc]) = __floats2bfloat162_rn(S[kt][2], S[kt][3]);
         }
         for (int t = wid; t < 64; t += 8) {
             uint2 k2 = reinterpret_cast<const uint2*>(K_scaled + (head_tok_base + b0 + t) * 128)[lane];
@@ -5422,10 +5430,9 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
                 uint2 wlp = *reinterpret_cast<const uint2*>(w_lo + ko + t4 * 4);
                 uint2 whp = *reinterpret_cast<const uint2*>(w_hi + ko + t4 * 4);
                 uint32_t a0 = wlp.x, a1 = whp.x, a2 = wlp.y, a3 = whp.y;
-                uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_S[vh_loc][grp][ko + t4 * 2]);
-                uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_S[vh_loc][grp][ko + 8 + t4 * 2]);
-                uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_S[vh_loc][8 + grp][ko + t4 * 2]);
-                uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_S[vh_loc][8 + grp][ko + 8 + t4 * 2]);
+                uint2 sp0 = *reinterpret_cast<const uint2*>(&s_S[vh_loc][grp][ko + t4 * 4]);
+                uint2 sp1 = *reinterpret_cast<const uint2*>(&s_S[vh_loc][8 + grp][ko + t4 * 4]);
+                uint32_t b00 = sp0.x, b01 = sp0.y, b10 = sp1.x, b11 = sp1.y;
                 mma_m16n8k16_bf16(u0[0], u0[1], u0[2], u0[3], a0, a1, a2, a3, b00, b01);
                 mma_m16n8k16_bf16(u1[0], u1[1], u1[2], u1[3], a0, a1, a2, a3, b10, b11);
             }
@@ -5438,14 +5445,15 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
             float2 tlo1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&ulo.y));
             float2 thi1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&uhi.y));
             float mlo = (r_lo < nb) ? 1.0f : 0.0f, mhi = (r_hi < nb) ? 1.0f : 0.0f;
-            s_Ut[vh_loc][t4 * 2 + 0][r_lo]     = __float2bfloat16((tlo0.x - u0[0]) * mlo);
-            s_Ut[vh_loc][t4 * 2 + 1][r_lo]     = __float2bfloat16((tlo0.y - u0[1]) * mlo);
-            s_Ut[vh_loc][t4 * 2 + 0][r_hi]     = __float2bfloat16((thi0.x - u0[2]) * mhi);
-            s_Ut[vh_loc][t4 * 2 + 1][r_hi]     = __float2bfloat16((thi0.y - u0[3]) * mhi);
-            s_Ut[vh_loc][8 + t4 * 2 + 0][r_lo] = __float2bfloat16((tlo1.x - u1[0]) * mlo);
-            s_Ut[vh_loc][8 + t4 * 2 + 1][r_lo] = __float2bfloat16((tlo1.y - u1[1]) * mlo);
-            s_Ut[vh_loc][8 + t4 * 2 + 0][r_hi] = __float2bfloat16((thi1.x - u1[2]) * mhi);
-            s_Ut[vh_loc][8 + t4 * 2 + 1][r_hi] = __float2bfloat16((thi1.y - u1[3]) * mhi);
+            int dclo = st_perm_col16(r_lo), dchi = st_perm_col16(r_hi);
+            s_Ut[vh_loc][t4 * 2 + 0][dclo]     = __float2bfloat16((tlo0.x - u0[0]) * mlo);
+            s_Ut[vh_loc][t4 * 2 + 1][dclo]     = __float2bfloat16((tlo0.y - u0[1]) * mlo);
+            s_Ut[vh_loc][t4 * 2 + 0][dchi]     = __float2bfloat16((thi0.x - u0[2]) * mhi);
+            s_Ut[vh_loc][t4 * 2 + 1][dchi]     = __float2bfloat16((thi0.y - u0[3]) * mhi);
+            s_Ut[vh_loc][8 + t4 * 2 + 0][dclo] = __float2bfloat16((tlo1.x - u1[0]) * mlo);
+            s_Ut[vh_loc][8 + t4 * 2 + 1][dclo] = __float2bfloat16((tlo1.y - u1[1]) * mlo);
+            s_Ut[vh_loc][8 + t4 * 2 + 0][dchi] = __float2bfloat16((thi1.x - u1[2]) * mhi);
+            s_Ut[vh_loc][8 + t4 * 2 + 1][dchi] = __float2bfloat16((thi1.y - u1[3]) * mhi);
         }
         __syncthreads();
 
@@ -5459,10 +5467,9 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
                 uint2 qlp = *reinterpret_cast<const uint2*>(q_lo + ko + t4 * 4);
                 uint2 qhp = *reinterpret_cast<const uint2*>(q_hi + ko + t4 * 4);
                 uint32_t a0 = qlp.x, a1 = qhp.x, a2 = qlp.y, a3 = qhp.y;
-                uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_S[vh_loc][grp][ko + t4 * 2]);
-                uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_S[vh_loc][grp][ko + 8 + t4 * 2]);
-                uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_S[vh_loc][8 + grp][ko + t4 * 2]);
-                uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_S[vh_loc][8 + grp][ko + 8 + t4 * 2]);
+                uint2 sp0 = *reinterpret_cast<const uint2*>(&s_S[vh_loc][grp][ko + t4 * 4]);
+                uint2 sp1 = *reinterpret_cast<const uint2*>(&s_S[vh_loc][8 + grp][ko + t4 * 4]);
+                uint32_t b00 = sp0.x, b01 = sp0.y, b10 = sp1.x, b11 = sp1.y;
                 mma_m16n8k16_bf16(o0[0], o0[1], o0[2], o0[3], a0, a1, a2, a3, b00, b01);
                 mma_m16n8k16_bf16(o1[0], o1[1], o1[2], o1[3], a0, a1, a2, a3, b10, b11);
             }
@@ -5476,10 +5483,9 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
                 uint2 mlp = *reinterpret_cast<const uint2*>(m_lo + to + t4 * 4);
                 uint2 mhp = *reinterpret_cast<const uint2*>(m_hi + to + t4 * 4);
                 uint32_t a0 = mlp.x, a1 = mhp.x, a2 = mlp.y, a3 = mhp.y;
-                uint32_t b00 = *reinterpret_cast<const uint32_t*>(&s_Ut[vh_loc][grp][to + t4 * 2]);
-                uint32_t b01 = *reinterpret_cast<const uint32_t*>(&s_Ut[vh_loc][grp][to + 8 + t4 * 2]);
-                uint32_t b10 = *reinterpret_cast<const uint32_t*>(&s_Ut[vh_loc][8 + grp][to + t4 * 2]);
-                uint32_t b11 = *reinterpret_cast<const uint32_t*>(&s_Ut[vh_loc][8 + grp][to + 8 + t4 * 2]);
+                uint2 up0 = *reinterpret_cast<const uint2*>(&s_Ut[vh_loc][grp][to + t4 * 4]);
+                uint2 up1 = *reinterpret_cast<const uint2*>(&s_Ut[vh_loc][8 + grp][to + t4 * 4]);
+                uint32_t b00 = up0.x, b01 = up0.y, b10 = up1.x, b11 = up1.y;
                 mma_m16n8k16_bf16(o0[0], o0[1], o0[2], o0[3], a0, a1, a2, a3, b00, b01);
                 mma_m16n8k16_bf16(o1[0], o1[1], o1[2], o1[3], a0, a1, a2, a3, b10, b11);
             }
@@ -5502,10 +5508,9 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
             #pragma unroll
             for (int ti = 0; ti < 4; ++ti) {
                 int to = ti * 16;
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_Ut[vh_loc][grp][to + t4 * 2]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_Ut[vh_loc][8 + grp][to + t4 * 2]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_Ut[vh_loc][grp][to + 8 + t4 * 2]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_Ut[vh_loc][8 + grp][to + 8 + t4 * 2]);
+                uint2 upa = *reinterpret_cast<const uint2*>(&s_Ut[vh_loc][grp][to + t4 * 4]);
+                uint2 upb = *reinterpret_cast<const uint2*>(&s_Ut[vh_loc][8 + grp][to + t4 * 4]);
+                uint32_t a0 = upa.x, a2 = upa.y, a1 = upb.x, a3 = upb.y;
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
                     int kr = wid4 * 32 + kt * 8 + grp;

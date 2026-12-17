@@ -581,3 +581,25 @@ Validation:
   (`parity_long_after_opt9.log`, `ALL_1TO1: True`).
 - Fill/suffix IDs unchanged.
 - Receipts: `fix16_pair.log`, `fix16.log`; `experiments.tsv` (exp022).
+
+
+## Wave 10: GDN state shared s_S/s_Ut pair layout + decode sign decode (2026-12-17)
+
+- Within `k_pf_gdn_wy_state_and_out_iq`, `s_S` (stride 144 bf16) and `s_Ut` (stride 80 bf16)
+  now store 16-element chunks in the same pair-permuted order as the global WY tensors so
+  the U/C/S MMA fragment loads become conflict-free `uint2` (LDS.64) loads.
+  Standalone state 0.618 -> 0.588 ms/layer (hash `4ff912a048a21783` identical); engine
+  `gdn_wy_state` 17.9 -> 16.7 ms.
+- Applied the same parity-adjusted nibble sign decode to the decode stile 1x8 helper.
+
+| Metric | exp022 (before) | exp023 (after) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.485 s / 5,796.6 tok/s | **4.471 s / 5,815.5 tok/s** |
+| Fill 55K TTFT / prefill | 5.262 s / 5,782.0 tok/s | **5.242 s / 5,803.7 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.601 s / 5,776.1 tok/s | **0.596 s / 5,828.2 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 0.664 s / 5,721.0 tok/s | **0.658 s / 5,776.3 tok/s** |
+| Profile total (26K suffix) | 587.6 ms | **585.9 ms** |
+
+Validation: Gate A edge parity 0-diff PASS; long 1:1 parity 3072/3072 ALL_1TO1 True
+(`parity_after_opt10.log`, `parity_long_after_opt10.log`, `parity_logs_after_opt10/`).
+Receipts: `fix17_pair.log`, `fix17.log`; `experiments.tsv` (exp023).
