@@ -360,6 +360,8 @@ def build_default_engine_cmd(
     kv_mode: Optional[str],
     expert_profile: Optional[str],
     iq_model: Optional[Any] = None,
+    ple_gguf: Optional[str] = None,
+    auto_expert_profile: bool = True,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
@@ -462,14 +464,14 @@ def build_default_engine_cmd(
     cmd = [
         str(binary),
         "--model", str(model_path),
-        "--ple-gguf", str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
+        "--ple-gguf", str(ple_gguf) if ple_gguf else str(models_dir / "iq3_xxs" / "Qwen4-35B-A3B-ngram-IQ4_NL.gguf"),
         "--dflash", str(models_dir / "iq3_xxs" / "dflash2_q4.q4iq"),
         "--max-seq", str(seq),
         "--kv", kv,
         "--serve-stdin",
     ]
     prof = expert_profile
-    if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
+    if auto_expert_profile and not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
         cand_b = models_dir / "iq3_xxs" / "expert_profile_q4ep.bin"
         if cand_a.exists():
@@ -3689,6 +3691,8 @@ def main() -> None:
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
     ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
+    ap.add_argument("--no-expert-profile", action="store_true", help="Do not auto-select an expert profile")
+    ap.add_argument("--ple-gguf", default=None, help="Override PLE GGUF table path for CUDA IQ backend")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
     ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
@@ -3711,6 +3715,10 @@ def main() -> None:
     ap.add_argument("--no-thinking-loop-guard", action="store_true", help="Disable automatic detection/closure of degenerate repeating loops inside <think>")
     ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
+    ap.add_argument("--pf-chunk", type=int, default=None, help="Engine prefill chunk size (passed as --pf-chunk)")
+    ap.add_argument("--vram-reserve-mb", type=int, default=None, help="VRAM reserve in MiB (passed as --vram-reserve-mb)")
+    ap.add_argument("--ple-io", choices=["auto", "direct", "ram"], default=None, help="PLE table I/O mode (passed as --ple-io)")
+    ap.add_argument("--tree-stop-p", type=float, default=None, help="Speculative tree stop probability (passed as --tree-stop-p)")
     args = ap.parse_args()
 
     # Reject unsupported --iq-model combinations before any host/tokenizer/engine work.
@@ -3785,9 +3793,19 @@ def main() -> None:
             kv_mode=args.kv,
             expert_profile=args.expert_profile,
             iq_model=args.iq_model,
+            ple_gguf=args.ple_gguf,
+            auto_expert_profile=not args.no_expert_profile,
         )
 
     eff_max_seq = 65536
+    if args.pf_chunk is not None and "--pf-chunk" not in cmd:
+        cmd.extend(["--pf-chunk", str(args.pf_chunk)])
+    if args.vram_reserve_mb is not None and "--vram-reserve-mb" not in cmd:
+        cmd.extend(["--vram-reserve-mb", str(args.vram_reserve_mb)])
+    if args.ple_io is not None and "--ple-io" not in cmd:
+        cmd.extend(["--ple-io", args.ple_io])
+    if args.tree_stop_p is not None and "--tree-stop-p" not in cmd:
+        cmd.extend(["--tree-stop-p", str(args.tree_stop_p)])
     if "--max-seq" in cmd:
         try:
             eff_max_seq = int(cmd[cmd.index("--max-seq") + 1])
