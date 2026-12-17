@@ -386,3 +386,50 @@ Validation:
 - Suffix/fill output IDs unchanged.
 - Receipts: `fix3_pair.log`, `fix3.log` (in this directory),
   `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp017).
+
+
+## Wave 5: QSA indexer/topk + GDN WY prep + attention V-store swizzle (2026-12-17)
+
+Further bit-exact optimizations after exp017 (suffix fresh 5.42K/5.36K tok/s, profile 638.3 ms):
+
+1. **Indexer score grid sizing**: `n_sp = clamp(256 / n_q8, 8, 128)` clamped by
+   `need = ceil(n_groups/32)` instead of the old 64/128 cap. Fewer blocks reload the
+   Q fragments (`a_reg`) and each block loops over more group slices; every score is
+   still computed by the same single-warp dot/scale/shuffle, so outputs are identical.
+2. **Warp-shuffle bitonic topk sort**: the 9-stage/45-barrier shared-memory bitonic sort
+   of `s_topk[512]` is replaced by a register sort using `__shfl_xor_sync` for all
+   `j < 32` stages and ping-pong shared buffers for the 10 `j >= 32` stages (10 barriers
+   instead of 45). Output group IDs are bit-identical.
+3. **GDN WY prep full-128-column T-application**: X is stored as `[token][128 dims]`
+   (using the previously unused second half of `s_x[64][128]`), each warp reuses the
+   T-fragment across 4 column tiles, and the two `dh` passes are merged (half the
+   barriers and 4x fewer shared T loads). Bit-identical output hash.
+4. **Attention `sVp` swizzle**: 16B chunk index `chunk ^ ((chunk >> 3) & 7)` makes V
+   stores and PV loads bank-conflict-free (removed the 2-way/8-lane store conflicts).
+   Bit-identical output.
+5. **Reverted build-time cuBLAS algorithm-pick experiments** (`N=8192 K=2048 -> pick 5`,
+   etc.): those changed FP16 accumulation order and broke the exact fill prompt IDs
+   (`271 727 1817 36040 ...` lost `36040`) even though the suffix IDs happened to match.
+   Kept the original picks.
+
+Final measurements with default flags (no profile, async adapt on):
+
+| Metric | exp017 (before) | exp018 (after) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.694 s / 5,538.5 tok/s | **4.660 s / 5,579.3 tok/s** |
+| Fill 55K TTFT / prefill | 5.595 s / 5,437.6 tok/s | **5.566 s / 5,466.1 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.641 s / 5,417.0 tok/s | **0.631 s / 5,503.3 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 0.709 s / 5,357.9 tok/s | **0.705 s / 5,388.2 tok/s** |
+| Suffix n8 decode tok/s | 149.5 / 226.7 | **149.9 / 225.7** |
+| 26K suffix profile total | 638.3 ms | **625.1 ms** (with profile env) |
+| `qsa_idx_topk` (score+topk) | 20.9 ms | **13.7 ms** |
+
+Validation:
+- Gate A edge parity (`nospec == dflash2 == hybrid`, 7 lengths x16 on `iq2s_abl`): **0-diff PASS**
+  (`parity_after_opt5.log`, `parity_logs_after_opt5/`).
+- Long-output/large-context 1:1 parity: 3,072/3,072 tokens identical to PolyStrata
+  (`parity_long_after_opt5.log`, `ALL_1TO1: True`).
+- Fill/suffix IDs unchanged.
+- Receipts: `fix5_pair.log`, `fix5.log`, `parity_after_opt5.log`,
+  `parity_long_after_opt5.log`, plus `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv`
+  (exp017 row committed here as well, exp018).

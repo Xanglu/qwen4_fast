@@ -2809,7 +2809,7 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
     int n_grp_items = (topk_grp != nullptr) ? min(valid_len >> 2, 512) : 0;
     int n_items = (topk_grp != nullptr) ? (n_grp_items * 4 + tail_len) : valid_len;
 
-    __shared__ half2 sVp[8][264];
+    __shared__ __align__(16) half2 sVp[8][264];
     __shared__ float sS_part[4][16][8];
     __shared__ half  sP[8][24];
     __shared__ float s_alpha[8];
@@ -2977,8 +2977,13 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
                     ov[2*j+1] = __halves2half2(__high2half(ha[j]), __high2half(hb[j]));
                 }
             }
-            reinterpret_cast<uint4*>(&sVp[p][c])[0] = *reinterpret_cast<const uint4*>(&ov[0]);
-            reinterpret_cast<uint4*>(&sVp[p][c])[1] = *reinterpret_cast<const uint4*>(&ov[4]);
+            {
+                int chunk0 = c >> 2;
+                int sw0 = chunk0 ^ ((chunk0 >> 3) & 7);
+                uint4* rowp = reinterpret_cast<uint4*>(&sVp[p][0]);
+                rowp[sw0] = *reinterpret_cast<const uint4*>(&ov[0]);
+                rowp[sw0 ^ 1] = *reinterpret_cast<const uint4*>(&ov[4]);
+            }
         }
 
         int pos0 = s_pos[gid], pos1 = s_pos[gid + 8];
@@ -3076,10 +3081,11 @@ __global__ void __launch_bounds__(128, 8) k_qsa_gqa8_prefill_mixed_perm(
             acc_o[im][0] *= al0; acc_o[im][1] *= al1;
             acc_o[im][2] *= al0; acc_o[im][3] *= al1;
             int d0 = d_base + im * 16 + gid, d1 = d0 + 8;
-            half2 hv0 = sVp[gth][d0];
-            half2 hv1 = sVp[gth][d1];
-            half2 hv2 = sVp[gth + 4][d0];
-            half2 hv3 = sVp[gth + 4][d1];
+            int swx = (((wid * 2 + (im >> 1)) & 7) << 2);
+            half2 hv0 = sVp[gth][d0 ^ swx];
+            half2 hv1 = sVp[gth][d1 ^ swx];
+            half2 hv2 = sVp[gth + 4][d0 ^ swx];
+            half2 hv3 = sVp[gth + 4][d1 ^ swx];
             uint32_t va0 = *reinterpret_cast<const uint32_t*>(&hv0);
             uint32_t va1 = *reinterpret_cast<const uint32_t*>(&hv1);
             uint32_t va2 = *reinterpret_cast<const uint32_t*>(&hv2);
@@ -5062,57 +5068,67 @@ __global__ void __launch_bounds__(128) k_pf_gdn_wy_prep_iq(
     __syncthreads();
 
     for (int pass = 0; pass < 2; ++pass) {
-        for (int dh = 0; dh < 2; ++dh) {
-            for (int t = wid; t < 64; t += 4) {
-                if (pass == 0) {
-                    uint2 v2 = reinterpret_cast<const uint2*>(W_chunk + (head_tok_off + t) * 128 + dh * 64)[lane >> 1];
-                    const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&v2);
-                    int sel = (lane & 1) * 2;
-                    wy_st_h16<128>(sx, lane * 2 + 0, t, p[sel + 0]);
-                    wy_st_h16<128>(sx, lane * 2 + 1, t, p[sel + 1]);
-                } else if (t < nb) {
-                    const __nv_bfloat16* vrow = qkvz + (size_t)(b0 + t) * 12288 + 4096 + vh * 128 + dh * 64;
-                    float bt = sigmoid_f32(ba[(size_t)(b0 + t) * 64 + vh]);
-                    float2 vf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(vrow + lane * 2));
-                    wy_st_h16<128>(sx, lane * 2 + 0, t, __float2bfloat16(vf.x * bt));
-                    wy_st_h16<128>(sx, lane * 2 + 1, t, __float2bfloat16(vf.y * bt));
-                } else {
-                    wy_st_h16<128>(sx, lane * 2 + 0, t, __float2bfloat16(0.0f));
-                    wy_st_h16<128>(sx, lane * 2 + 1, t, __float2bfloat16(0.0f));
-                }
-            }
-            __syncthreads();
-            __nv_bfloat16* dst_base = (pass == 0) ? W_chunk : U_tilde;
-            // Balanced triangular application: each warp owns 2 column tiles and
-            // loops over all 4 row tiles (20 MMAs/warp instead of 8/16/24/32).
-            #pragma unroll
-            for (int nc_i = 0; nc_i < 2; ++nc_i) {
-                int nc = wid * 2 + nc_i;
-                int d0 = nc * 8;
+        for (int t = wid; t < 64; t += 4) {
+            if (pass == 0) {
+                uint2 v2 = *reinterpret_cast<const uint2*>(W_chunk + (head_tok_off + t) * 128 + lane * 4);
+                const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&v2);
+                int row = (lane & 15) * 4, col = t + ((lane >> 4) << 6);
                 #pragma unroll
-                for (int rt = 0; rt < 4; ++rt) {
-                    int r0 = rt * 16;
-                    int r_lo = r0 + grp, r_hi = r0 + grp + 8;
-                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                    #pragma unroll
-                    for (int ki = 0; ki < 4; ++ki) {
-                        if (ki > rt) break;
-                        int ko = ki * 16;
-                        uint32_t ta0 = wy_ld_h32<64>(sTbf, r_lo, ko + t4 * 2);
-                        uint32_t ta1 = wy_ld_h32<64>(sTbf, r_hi, ko + t4 * 2);
-                        uint32_t ta2 = wy_ld_h32<64>(sTbf, r_lo, ko + 8 + t4 * 2);
-                        uint32_t ta3 = wy_ld_h32<64>(sTbf, r_hi, ko + 8 + t4 * 2);
-                        uint32_t xb0 = wy_ld_h32<128>(sx, d0 + grp, ko + t4 * 2);
-                        uint32_t xb1 = wy_ld_h32<128>(sx, d0 + grp, ko + 8 + t4 * 2);
-                        mma_m16n8k16_bf16(a0, a1, a2, a3, ta0, ta1, ta2, ta3, xb0, xb1);
-                    }
-                    int col = dh * 64 + d0 + t4 * 2;
-                    *reinterpret_cast<__nv_bfloat162*>(dst_base + (head_tok_off + r_lo) * 128 + col) = __floats2bfloat162_rn(a0, a1);
-                    *reinterpret_cast<__nv_bfloat162*>(dst_base + (head_tok_off + r_hi) * 128 + col) = __floats2bfloat162_rn(a2, a3);
+                for (int j = 0; j < 4; ++j) wy_st_h16<128>(sx, row + j, col, p[j]);
+            } else if (t < nb) {
+                const __nv_bfloat16* vrow = qkvz + (size_t)(b0 + t) * 12288 + 4096 + vh * 128 + lane * 4;
+                uint2 v2 = *reinterpret_cast<const uint2*>(vrow);
+                const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&v2);
+                float bt = sigmoid_f32(ba[(size_t)(b0 + t) * 64 + vh]);
+                int row = (lane & 15) * 4, col = t + ((lane >> 4) << 6);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) wy_st_h16<128>(sx, row + j, col, __float2bfloat16(__bfloat162float(p[j]) * bt));
+            } else {
+                int row = (lane & 15) * 4, col = t + ((lane >> 4) << 6);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) wy_st_h16<128>(sx, row + j, col, __float2bfloat16(0.0f));
+            }
+        }
+        __syncthreads();
+        __nv_bfloat16* dst_base = (pass == 0) ? W_chunk : U_tilde;
+        // Full-128-col T application with T-fragment reuse across 4 column tiles per warp.
+        #pragma unroll
+        for (int rt = 0; rt < 4; ++rt) {
+            int r0 = rt * 16;
+            int r_lo = r0 + grp, r_hi = r0 + grp + 8;
+            float c[4][4];
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) c[ni][j] = 0.0f;
+            #pragma unroll
+            for (int ki = 0; ki < 4; ++ki) {
+                if (ki > rt) break;
+                int ko = ki * 16;
+                uint32_t ta0 = wy_ld_h32<64>(sTbf, r_lo, ko + t4 * 2);
+                uint32_t ta1 = wy_ld_h32<64>(sTbf, r_hi, ko + t4 * 2);
+                uint32_t ta2 = wy_ld_h32<64>(sTbf, r_lo, ko + 8 + t4 * 2);
+                uint32_t ta3 = wy_ld_h32<64>(sTbf, r_hi, ko + 8 + t4 * 2);
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nt = wid * 4 + ni;
+                    int dh = nt >> 3;
+                    int d0 = (nt & 7) * 8;
+                    int colh = dh * 64 + ko + t4 * 2;
+                    uint32_t xb0 = wy_ld_h32<128>(sx, d0 + grp, colh);
+                    uint32_t xb1 = wy_ld_h32<128>(sx, d0 + grp, colh + 8);
+                    mma_m16n8k16_bf16(c[ni][0], c[ni][1], c[ni][2], c[ni][3], ta0, ta1, ta2, ta3, xb0, xb1);
                 }
             }
-            __syncthreads();
+            #pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                int nt = wid * 4 + ni;
+                int col = nt * 8 + t4 * 2;
+                *reinterpret_cast<__nv_bfloat162*>(dst_base + (head_tok_off + r_lo) * 128 + col) = __floats2bfloat162_rn(c[ni][0], c[ni][1]);
+                *reinterpret_cast<__nv_bfloat162*>(dst_base + (head_tok_off + r_hi) * 128 + col) = __floats2bfloat162_rn(c[ni][2], c[ni][3]);
+            }
         }
+        __syncthreads();
     }
 }
 

@@ -2539,22 +2539,30 @@ __global__ void __launch_bounds__(512) k_qsa_topk_512grp_iq(
         __syncthreads();
     }
 
-    // Wave 3: 9-stage bitonic sort of s_topk[512] -> 100% DETERMINISTIC 0-diff sparse parity + ascending L2 locality!
+    // Register/warp-shuffle bitonic sort: only j>=32 steps touch shared memory (10 barriers vs 45).
+    __shared__ int s_tmp[GRP_BUDGET];
+    int val = s_topk[tid];
+    int* cur_buf = s_topk;
+    int* nxt_buf = s_tmp;
     for (int k = 2; k <= GRP_BUDGET; k <<= 1) {
+        bool asc = ((tid & k) == 0);
         for (int j = k >> 1; j > 0; j >>= 1) {
-            int ixj = tid ^ j;
-            if (ixj > tid) {
-                int a = s_topk[tid], bval = s_topk[ixj];
-                bool asc = ((tid & k) == 0);
-                if (asc ? (a > bval) : (a < bval)) {
-                    s_topk[tid] = bval;
-                    s_topk[ixj] = a;
-                }
+            bool low = ((tid & j) == 0);
+            bool keep_min = (low == asc);
+            if (j >= 32) {
+                int* wb = cur_buf;
+                wb[tid] = val;
+                __syncthreads();
+                int other = wb[tid ^ j];
+                val = keep_min ? ((val < other) ? val : other) : ((val > other) ? val : other);
+                int* tb = cur_buf; cur_buf = nxt_buf; nxt_buf = tb;
+            } else {
+                int other = __shfl_xor_sync(0xFFFFFFFFu, val, j);
+                val = keep_min ? ((val < other) ? val : other) : ((val > other) ? val : other);
             }
-            __syncthreads();
         }
     }
-    int out_g = s_topk[tid];
+    int out_g = val;
     dst[tid] = (out_g == 0x7FFFFFFF) ? -1 : out_g;
 }
 

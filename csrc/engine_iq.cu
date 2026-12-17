@@ -3995,13 +3995,15 @@ struct Qwen4IQEngine {
                         for (int q0 = 0; q0 < B; q0 += idx_batch) {
                             int qb = std::min(idx_batch, B - q0);
                             int n_q8 = (qb + 7) / 8;
-                            int n_sp = (n_q8 >= 4) ? 64 : 128;
+                            // Keep ~128-256 persistent blocks per launch: each block reuses its
+                            // Q fragments across many group slices (fewer blocks reloading a_reg).
+                            int n_sp = std::max(8, std::min(128, 256 / std::max(1, n_q8)));
                             if (pos_ptr == nullptr) {
                                 // One block-x slice covers 32 groups (4 warps x 8 groups).
                                 // Launch only the slices the current position prefix needs.
                                 int ng_max = (pos_imm + q0 + qb + 3) >> 2;
                                 int need = (ng_max + 31) >> 5;
-                                n_sp = std::max(1, std::min(128, need));
+                                n_sp = std::max(1, std::min(n_sp, need));
                             }
                             k_qsa_idx_score_s8tc_batched<<<dim3(n_sp, n_q8), 128, 0, stream>>>(
                                 d_idx_q_s8 + (size_t)q0 * 4 * 128, d_idx_q_sc + (size_t)q0 * 4,
