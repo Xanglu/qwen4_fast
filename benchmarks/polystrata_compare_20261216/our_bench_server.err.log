@@ -1,0 +1,48 @@
+[serve] Reserved http://127.0.0.1:8081 — loading tokenizer from C:\Users\Jacob\.polystrata_bench\tok_ours...
+[serve] Starting engine: 'C:\Users\Jacob\Projects\qwen4-3070\build-win\qwen4_fast_iq.exe' --model 'C:\Users\Jacob\.qwen4_fast\models\iq2s_abl\qwen4_iq.q4iq' --ple-gguf 'C:\Users\Jacob\Documents\Strata\Models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf' --dflash 'C:\Users\Jacob\.qwen4_fast\models\iq3_xxs\dflash2_q4.q4iq' --max-seq 262144 --kv int4 --mode hybrid --pf-chunk 4096 --vram-reserve-mb 768 --tree-stop-p 0 --ple-io direct --prefix-cache-slots 8 --serve-stdin --allow-sampling
+[qwen4_fast_iq] INT4 KV host offload: 1.41 GiB pinned RAM, 16384-token INT8 VRAM prefix (170.0 MiB)
+HybridPrefixCache initialized: 8 slots x 73.0 MiB = 583.7 MiB pinned RAM
+[qwen4_fast_iq] PLE table preloaded into OS RAM cache: 20.27 GiB in 7.82s (wall 7.82s)
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.16 / 8.00 GiB
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.17 / 8.00 GiB
+[engine] GPU: NVIDIA GeForce RTX 3070 (sm_86, 46 SMs, 8.00 GiB VRAM)
+[engine] embed_tokens (0.95 GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)
+[engine] Loaded dense weights (0.20 GiB raw + 1.56 GiB s8tc_packed + compact DF2-Q4 LM) in 1.10s
+[engine] Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+[engine] PLE Q8_0 table (20.27 GiB on disk) via Windows unpinned mmap: staging 8.5 MiB/batch, 0.00 GiB pinned RAM (0.00s)
+[engine] Experts resident: 3049/10240 (29.8% VRAM = 2.79 GiB, Hybrid-CPU+DMA RAM = 9.39 GiB, profile=round-robin, AVX2+AdaptCache) loaded in 7.82s
+[engine] Wave 9 Hybrid Offload ON: 8 CPU threads (AVX2+FMA exact-INT8) + 3049-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+[engine] Ready! max_seq=262144 (INT4 KV, QSA-Top2048 INT8-TC) | VRAM used: 7.42 / 8.00 GiB (0.58 GiB free)
+[engine] CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=4096, commit[1..8], DFlash2+Verify mega, df_vocab=160000, Lattice-DDTree ON)!
+[serve] Engine caps: delta_prompt sample_penalties (cancel=off, delta_prompt=on, penalties=on)
+[serve] Engine READY (weights resident in VRAM).
+
+=== qwen4_fast ready ===
+  Chat UI  : http://127.0.0.1:8081
+  API / v1 : http://127.0.0.1:8081/v1
+  Telemetry: http://127.0.0.1:8081/v1/telemetry
+  Model ID : qwen4-35b-a3b
+  Backend  : custom (C:\Users\Jacob\Projects\qwen4-3070\build-win\qwen4_fast_iq.exe)
+  Context  : 262,144 tok · Mode: hybrid · reasoning=high
+  Sampling : GEN_S (Qwen4 default temp=1.0/0.7, top_p=0.95, top_k=20)
+  Cache    : HybridPrefixCache (8 slots)
+  Guard    : Thinking-loop guard ON (auto-closes degenerate <think> cycles)
+
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+[http] 127.0.0.1 - "GET /health HTTP/1.1" 200 -
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.16 / 8.00 GiB
+[prefix-cache] reused=0 prefilled=33
+[gen] stream prompt=33 comp=256 prefill=160 tok/s decode=141.3 tok/s accept=3.24x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.16 / 8.00 GiB
+[prefix-cache] reused=0 prefilled=2959
+[gen] stream prompt=2959 comp=256 prefill=3953 tok/s decode=134.3 tok/s accept=3.27x finish=length
+[http] 127.0.0.1 - "POST /v1/chat/completions HTTP/1.1" 200 -
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.16 / 8.00 GiB
+[prefix-cache] reused=0 prefilled=10322
+[gen] stream prompt=10322 comp=256 prefill=4144 tok/s decode=128.9 tok/s accept=3.04x finish=length

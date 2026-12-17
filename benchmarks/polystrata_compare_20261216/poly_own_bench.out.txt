@@ -1,0 +1,10 @@
+starting qwen4-iq2s-abl-poly on port 8080 (a first start takes a minute or two) ...
+
+qwen4-iq2s-abl-poly (qwen4exp, IQ2_S, context 262144)
+       prompt      tokens in            out         TTFT s  prefill tok/s   decode tok/s     cache hits      MTP right       VRAM GiB        RAM GiB          GPU %          CPU %
+        short             33            238          1.051           31.5           75.9          0.831           0.75           7.26          19.14           50.8           30.9
+    long-2000           2959            256          3.013          990.1           88.3          0.844          0.779           7.34          19.91           66.0           36.4
+    long-8000          10322            228          5.963         1390.5           86.3          0.876          0.717           7.37           20.9           75.8           30.0
+
+VRAM and RAM are the machine's use at its highest while the request ran, not the engine's alone.
+written: C:\Users\Jacob\.polystrata_bench\poly_own_bench.json

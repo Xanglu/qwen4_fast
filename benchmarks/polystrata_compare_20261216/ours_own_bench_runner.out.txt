@@ -1,0 +1,14 @@
+[ours-bench] starting our serve.py on 8081 ...
+[ours-bench] our server ready; starting shim on 8080 ...
+[ours-bench] running PolyStrata's polystrata.py benchmark ...
+
+qwen4-iq2s-abl-ours (qwen4exp, None, context 262144)
+       prompt      tokens in            out         TTFT s  prefill tok/s   decode tok/s     cache hits      MTP right       VRAM GiB        RAM GiB          GPU %          CPU %
+        short             33            256          0.224          160.0          141.3              -              -            6.3          21.15           98.3           58.5
+    long-2000           2959            256          0.774         3953.0          134.3              -              -           6.92          21.31          100.0           47.0
+    long-8000          10322            256          2.528         4144.0          128.9              -              -           6.92          21.61          100.0           31.6
+
+VRAM and RAM are the machine's use at its highest while the request ran, not the engine's alone.
+written: C:\Users\Jacob\.polystrata_bench\ours_own_bench.json
+
+[ours-bench] rc=0

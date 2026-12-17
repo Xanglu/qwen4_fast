@@ -127,3 +127,52 @@ Logs: `parity_logs/edge_{nospec,dflash2,hybrid}.log`. Cross-engine greedy equali
 - `parity_logs/` - Gate A edge parity logs after IQ1_S support
 - `pack_our_model.log`, `build_engine.log`, `test_load.log` - model pack, engine build, PolyStrata smoke test
 - Harnesses: `tools/bench_longctx_turns.py` (ours) and `bench_polystrata.py` / `tools/bench_polystrata.py` (PolyStrata line protocol)
+
+## PolyStrata's own benchmark (`polystrata.py benchmark`) - same model, both engines
+
+PolyStrata ships `python terminal/polystrata.py benchmark --model <name> --max-tokens 256 --json <file>`:
+it sends a short prompt and two long prompts built from PolyStrata's `docs/GLM.md` + `README.md`, greedily
+(temperature 0), streaming, and reports TTFT measured by the client plus engine prefill/decode tok/s and
+machine VRAM/RAM/GPU/CPU peaks. Both engines used the same local **GSQ-RCO-IQ2_S-abliterated** model,
+same Q8_0 PLE table, and the tokenizer/chat template extracted from its shard 1; both tokenized the
+benchmark prompts identically (`33 / 2,959 / 10,322` tokens in).
+
+- PolyStrata side: `strata-poly` `v0.2.20-poly.15` (engine `0.1.66`) started by PolyStrata's own server from
+  config `strata-qwen4-iq2s-abl-poly.json` (`--kv q4_0 --vram-pool --prompt-batch 4096 --threads 8
+  --vram-reserve-mib 512`, built-in expert profile, embedded MTP).
+- Our engine side: `qwen4_fast_iq` `--kv int4 --mode hybrid --pf-chunk 4096 --vram-reserve-mb 768`, no
+  expert profile, served by `tools/serve.py` on port 8081 with `--thinking-answer-reserve 0 --thinking-budget 0`
+  (so our server's automatic thinking-budget cap does not trigger on `max_tokens=256`), selected from
+  `strata-qwen4-iq2s-abl-ours.json`. PolyStrata's unmodified `terminal/polystrata.py benchmark` drove our
+  server through a small local compatibility shim (`tools/poly_bench_shim.py` + `tools/run_poly_bench_ours.py`)
+  implementing `/health`, `/api/models/load`, `/metrics` and streaming `/v1/chat/completions` proxy.
+
+### PolyStrata benchmark table
+
+| Prompt | Engine | Tokens in | Out | TTFT s | Prefill tok/s | Decode tok/s | Cache hits | MTP right | VRAM GiB | RAM GiB | GPU % | CPU % |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| short | **qwen4_fast_iq** | 33 | 256 | **0.224** | **160.0** | **141.3** | - | - | **6.30** | 21.15 | 98.3 | 58.5 |
+| short | PolyStrata | 33 | 238 | 1.051 | 31.5 | 75.9 | 0.831 | 0.750 | 7.26 | 19.14 | 50.8 | 30.9 |
+| long-2000 | **qwen4_fast_iq** | 2,959 | 256 | **0.774** | **3,953.0** | **134.3** | - | - | **6.92** | 21.31 | 100.0 | 47.0 |
+| long-2000 | PolyStrata | 2,959 | 256 | 3.013 | 990.1 | 88.3 | 0.844 | 0.779 | 7.34 | 19.91 | 66.0 | 36.4 |
+| long-8000 | **qwen4_fast_iq** | 10,322 | 256 | **2.528** | **4,144.0** | **128.9** | - | - | **6.92** | 21.61 | 100.0 | 31.6 |
+| long-8000 | PolyStrata | 10,322 | 228 | 5.963 | 1,390.5 | 86.3 | 0.876 | 0.717 | 7.37 | 20.90 | 75.8 | 30.0 |
+
+Headline:
+- TTFT: ours **4.69x lower** on short, **3.89x lower** on long-2000, **2.36x lower** on long-8000.
+- Prefill: ours **3.99x faster** on long-2000 and **2.98x faster** on long-8000 (160 vs 31.5 tok/s on the tiny 33-token prompt, dominated by fixed overhead).
+- Decode (256-token prose, greedy): ours **1.86x / 1.52x / 1.49x faster** (141.3 / 134.3 / 128.9 vs 75.9 / 88.3 / 86.3 tok/s).
+- Peak VRAM: ours 6.30-6.92 GiB vs PolyStrata 7.26-7.37 GiB. Peak machine RAM: ours 21.15-21.61 vs 19.14-20.90 GiB
+  (system-wide measurement including Windows page cache/desktop; not engine-only).
+- Our engine's logged speculative acceptance (`accept=`) was 3.24x / 3.27x / 3.04x on these prose prompts.
+
+Caveats:
+- `-` in Cache hits / MTP right for our engine: our server does not expose PolyStrata's expert-cache hit rate
+  or MTP offered/accepted counters; PolyStrata's "cache hits" is its expert-cache hit rate, not prompt/KV prefix reuse.
+- Output token counts differ on short/long-8000 (ours 256 = length cap; PolyStrata 238/228 = stop), reflecting
+  different server stop/EOS handling and/or KV quantizers (our custom INT4 vs PolyStrata Q4_0), not a controlled token-parity run.
+  Prompt token counts match exactly on all three requests.
+- PolyStrata used its shipped built-in expert profile + embedded MTP; ours used no profile + DFlash2/SamLookup.
+- Single run each on the same desktop-loaded machine; machine-wide GPU/CPU/RAM readings include desktop activity.
+- Raw receipts: `poly_own_bench.{json,out.txt}`, `poly_bench_server.err.log`, `ours_own_bench.json`,
+  `ours_own_bench_runner.out.txt`, `our_bench_server.err.log`.
