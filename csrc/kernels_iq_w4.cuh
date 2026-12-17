@@ -3648,7 +3648,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_q8_fused(
         }
     }
 
-    __shared__ float s_acc[4][8][32]; // 4 KB -> high occupancy, STACK:0!
+    __shared__ float s_acc[4][8][36]; // 4 KB -> high occupancy, STACK:0!
     int lr0 = wid_dt * 16 + gid, lr1 = lr0 + 8;
     int d0  = qblk * 32 + lr0,   d1  = qblk * 32 + lr1;
 
@@ -3742,7 +3742,7 @@ __global__ void __launch_bounds__(256, 3) k_hc_up_mix_q8_persist(
         wq[blk] = t->q[lane];
         wd[blk] = __floats2half2_rn(__half2float(t->d[gid]), __half2float(t->d[gid + 8]));
     }
-    __shared__ float s_acc[4][8][32];
+    __shared__ float s_acc[4][8][36];
     int lr0 = wid_dt * 16 + gid, lr1 = lr0 + 8;
     int d0 = qblk * 32 + lr0, d1 = qblk * 32 + lr1;
     int n_batches = (active_B + 15) >> 4;
@@ -5144,9 +5144,9 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
     __nv_bfloat16* __restrict__ core_out,
     int C, int C_pad, int n_chunks
 ) {
-    __shared__ alignas(16) __nv_bfloat16 s_S[2][16][132];
-    __shared__ alignas(16) __nv_bfloat16 s_Ut[2][16][66];
-    __shared__ alignas(16) __nv_bfloat16 s_Kt[128][66];
+    __shared__ alignas(16) __nv_bfloat16 s_S[2][16][136];
+    __shared__ alignas(16) __nv_bfloat16 s_Ut[2][16][72];
+    __shared__ alignas(16) __nv_bfloat16 s_K[64][132];
 
     const int tid = threadIdx.x, wid = tid >> 5;
     const int vh = blockIdx.y, vh_loc = wid >> 2, wid4 = wid & 3, lane = tid & 31, grp = lane >> 2, t4 = lane & 3;
@@ -5175,9 +5175,7 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
         }
         for (int t = wid; t < 64; t += 8) {
             uint2 k2 = reinterpret_cast<const uint2*>(K_scaled + (head_tok_base + b0 + t) * 128)[lane];
-            const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&k2);
-            s_Kt[lane * 4 + 0][t] = kp[0]; s_Kt[lane * 4 + 1][t] = kp[1];
-            s_Kt[lane * 4 + 2][t] = kp[2]; s_Kt[lane * 4 + 3][t] = kp[3];
+            reinterpret_cast<uint2*>(&s_K[t][0])[lane] = k2;
         }
         __syncthreads();
 
@@ -5279,8 +5277,10 @@ __global__ void __launch_bounds__(256) k_pf_gdn_wy_state_and_out_iq(
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
                     int kr = wid4 * 32 + kt * 8 + grp;
-                    uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_Kt[kr][to + t4 * 2]);
-                    uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_Kt[kr][to + 8 + t4 * 2]);
+                    const uint16_t* sK = reinterpret_cast<const uint16_t*>(&s_K[0][0]);
+                    int c0 = to + t4 * 2;
+                    uint32_t b0 = (uint32_t)sK[c0 * 132 + kr] | ((uint32_t)sK[(c0 + 1) * 132 + kr] << 16);
+                    uint32_t b1 = (uint32_t)sK[(c0 + 8) * 132 + kr] | ((uint32_t)sK[(c0 + 9) * 132 + kr] << 16);
                     mma_m16n8k16_bf16(S[kt][0], S[kt][1], S[kt][2], S[kt][3], a0, a1, a2, a3, b0, b1);
                 }
             }

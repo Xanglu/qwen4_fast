@@ -1625,15 +1625,17 @@ __global__ void __launch_bounds__(256, 3) k_moe_gu_silu_s8tc_pf_stile4(
                 const int tbase = 8 * g;
                 if (tbase >= m) break;
                 const int t0 = 8 * gg + 2 * gth, t1 = t0 + 1;
-                s_rm[t0 * 32 + r0] = c[g][0]; s_rm[t1 * 32 + r0] = c[g][1];
-                s_rm[t0 * 32 + r1] = c[g][2]; s_rm[t1 * 32 + r1] = c[g][3];
+                const int sw = ((t0 >> 1) & 3) << 3;
+                s_rm[t0 * 32 + (r0 ^ sw)] = c[g][0]; s_rm[t1 * 32 + (r0 ^ sw)] = c[g][1];
+                s_rm[t0 * 32 + (r1 ^ sw)] = c[g][2]; s_rm[t1 * 32 + (r1 ^ sw)] = c[g][3];
             }
             __syncthreads();
             int lim = min(32, m - 32 * ch);
             for (int tl = lwid; tl < lim; tl += 4) {
                 int t = 32 * ch + tl;
-                float g = s_rg[tl * 32 + lane];
-                float u = s_ru[tl * 32 + lane];
+                int swcol = lane ^ (((tl >> 1) & 3) << 3);
+                float g = s_rg[tl * 32 + swcol];
+                float u = s_ru[tl * 32 + swcol];
                 float v = __bfloat162float(__float2bfloat16(silu_bitexact_f32(g) * u));
                 float amax = __uint_as_float(__reduce_max_sync(0xFFFFFFFFu, __float_as_uint(fabsf(v))));
                 float d = amax * (1.0f / 127.0f);
@@ -1750,8 +1752,9 @@ __global__ void __launch_bounds__(256, 3) k_moe_down_s8tc_pf_stile4(
                 const int tbase = 8 * g;
                 if (tbase >= m) break;
                 const int t0 = 8 * gg + 2 * gth, t1 = t0 + 1;
-                s_r[t0 * 64 + r0] = c[g][0]; s_r[t1 * 64 + r0] = c[g][1];
-                s_r[t0 * 64 + r1] = c[g][2]; s_r[t1 * 64 + r1] = c[g][3];
+                const int sw = ((t0 >> 1) & 3) << 3;
+                s_r[t0 * 64 + (r0 ^ sw)] = c[g][0]; s_r[t1 * 64 + (r0 ^ sw)] = c[g][1];
+                s_r[t0 * 64 + (r1 ^ sw)] = c[g][2]; s_r[t1 * 64 + (r1 ^ sw)] = c[g][3];
             }
             __syncthreads();
             int lim = min(32, m - 32 * ch);
@@ -1761,8 +1764,9 @@ __global__ void __launch_bounds__(256, 3) k_moe_down_s8tc_pf_stile4(
                 int tok = sorted_tok[pos], slot = sorted_slot[pos];
                 float tw = topk_w[(size_t)tok * 8 + slot];
                 half* dst = reinterpret_cast<half*>(moe_part8) + ((size_t)tok * 8 + slot) * 2048 + blk * 64;
-                dst[lane]      = __float2half(s_r[tl * 64 + lane]      * tw);
-                dst[lane + 32] = __float2half(s_r[tl * 64 + lane + 32] * tw);
+                int swl = lane ^ (((tl >> 1) & 3) << 3);
+                dst[lane]      = __float2half(s_r[tl * 64 + swl]        * tw);
+                dst[lane + 32] = __float2half(s_r[tl * 64 + (swl + 32)] * tw);
             }
             __syncthreads();
         }

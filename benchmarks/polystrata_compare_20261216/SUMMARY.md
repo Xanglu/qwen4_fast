@@ -433,3 +433,44 @@ Validation:
 - Receipts: `fix5_pair.log`, `fix5.log`, `parity_after_opt5.log`,
   `parity_long_after_opt5.log`, plus `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv`
   (exp017 row committed here as well, exp018).
+
+
+## Wave 6: shared-memory layout / bank-conflict fixes (2026-12-17)
+
+Bit-exact shared-memory layout optimizations after exp018 (suffix fresh 5.50K/5.39K tok/s):
+
+1. **GDN WY `state_and_out` kernel** (standalone 0.967 -> 0.785 ms/layer, -18.8%):
+   - `s_K` is stored in natural `[token 64][dim 132]` layout with a single vectorized
+     `uint2` global load + `uint2` shared store per lane (replacing a 4x scalar
+     `STS.U16` transpose with 4-way bank conflicts); the state-update B fragments pack
+     the two tokens from `s_K[t][kr]` / `s_K[t+1][kr]`.
+   - `s_S` stride 136 halves (row coefficient 4 banks -> all 32 lanes conflict-free for
+     both the Q/K S-layout writes and the U/Q MMA B-fragment loads).
+   - `s_Ut` stride 72 halves (row coefficient 4 banks -> conflict-free M_qk x U_tilde
+     B-fragment reads).
+2. **MoE stile4 GU/DN epilogue scratch**: XOR-swizzled column
+   `r ^ (((t >> 1) & 3) << 3)` makes the `c -> shared` transpose stores conflict-free
+   while keeping the coalesced epilogue reads conflict-free (standalone hash identical;
+   IQ3_S GU 2.585 -> 2.411, IQ2_XXS 2.493 -> 2.366, IQ2_S 3.06 -> 2.984 ms).
+3. **HC-up fused/persist**: `s_acc` padded from `[4][8][32]` to `[4][8][36]` to remove
+   4-way write conflicts (standalone 0.419 -> 0.405 ms/call, hash identical).
+
+Final measurements (default flags, no profile):
+
+| Metric | exp018 (before) | exp019 (after) |
+|---|---:|---:|
+| Fill 26K TTFT / prefill | 4.660 s / 5,579.3 tok/s | **4.606 s / 5,644.9 tok/s** |
+| Fill 55K TTFT / prefill | 5.566 s / 5,466.1 tok/s | **5.499 s / 5,532.2 tok/s** |
+| Suffix 26K TTFT / fresh prefill | 0.631 s / 5,503.3 tok/s | **0.623 s / 5,569.8 tok/s** |
+| Suffix 55K TTFT / fresh prefill | 0.705 s / 5,388.2 tok/s | **0.698 s / 5,444.7 tok/s** |
+| Suffix n8 decode tok/s | 149.9 / 225.7 | **148.6 / 224.6** |
+| `gdn_wy_state` (26K suffix profile) | 27.3 ms | **22.8 ms** |
+
+Validation:
+- Gate A edge parity (`nospec == dflash2 == hybrid`, 7 lengths x16 on `iq2s_abl`): **0-diff PASS**
+  (`parity_after_opt6.log`, `parity_logs_after_opt6/`).
+- Long-output/large-context 1:1 parity: 3,072/3,072 tokens identical to PolyStrata
+  (`parity_long_after_opt6.log`, `ALL_1TO1: True`).
+- Fill/suffix IDs unchanged.
+- Receipts: `fix7_pair.log`, `fix7.log` (in this directory),
+  `benchmarks/rtx3070_opencode_longctx_20261216/experiments.tsv` (exp019).
