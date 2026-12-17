@@ -498,18 +498,13 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
             float dw0 = d0 * (0.5f + (float)(aux0 >> 28)) * 0.5f;
             float dw1 = d1 * (0.5f + (float)(aux1 >> 28)) * 0.5f;
             uint32_t qw = st->q[sub8][lane];
-            uint32_t sl0 = unpack_ksigns((uint8_t)(aux0 >> sh_lo));
-            uint32_t sh0 = unpack_ksigns((uint8_t)(aux0 >> sh_hi));
-            uint32_t sl1 = unpack_ksigns((uint8_t)(aux1 >> sh_lo));
-            uint32_t sh1 = unpack_ksigns((uint8_t)(aux1 >> sh_hi));
-            int sa0 = __vcmpne4((int)(sl0 & smask), 0);
-            int sa2 = __vcmpne4((int)(sh0 & smask), 0);
-            int sa1 = __vcmpne4((int)(sl1 & smask), 0);
-            int sa3 = __vcmpne4((int)(sh1 & smask), 0);
-            uint32_t a0 = iq_sign4_apply((uint32_t)(iq3xxs_grid[(qw      ) & 0xFFu]), (uint32_t)sa0);
-            uint32_t a2 = iq_sign4_apply((uint32_t)(iq3xxs_grid[(qw >>  8) & 0xFFu]), (uint32_t)sa2);
-            uint32_t a1 = iq_sign4_apply((uint32_t)(iq3xxs_grid[(qw >> 16) & 0xFFu]), (uint32_t)sa1);
-            uint32_t a3 = iq_sign4_apply((uint32_t)(iq3xxs_grid[(qw >> 24) & 0xFFu]), (uint32_t)sa3);
+            int wh_sg = gth & 1;
+            uint32_t v0s = (uint8_t)(aux0 >> sh_lo), v2s = (uint8_t)(aux0 >> sh_hi);
+            uint32_t v1s = (uint8_t)(aux1 >> sh_lo), v3s = (uint8_t)(aux1 >> sh_hi);
+            uint32_t a0 = iq2_sign4_apply_packed((uint32_t)(iq3xxs_grid[(qw      ) & 0xFFu]), v0s, wh_sg);
+            uint32_t a2 = iq2_sign4_apply_packed((uint32_t)(iq3xxs_grid[(qw >>  8) & 0xFFu]), v2s, wh_sg);
+            uint32_t a1 = iq2_sign4_apply_packed((uint32_t)(iq3xxs_grid[(qw >> 16) & 0xFFu]), v1s, wh_sg);
+            uint32_t a3 = iq2_sign4_apply_packed((uint32_t)(iq3xxs_grid[(qw >> 24) & 0xFFu]), v3s, wh_sg);
             int soff = sub8 * 8;
             if (do0) {
                 int tg = tb0 + gid, t0 = tb0 + 2*gth, t1 = t0 + 1;
@@ -644,14 +639,12 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
             uint32_t qh0 = (uint32_t)(q0 >> (q_sh + 32)) & 0xFFFFu;
             uint32_t ql1 = (uint32_t)(q1 >> q_sh) & 0xFFFFu;
             uint32_t qh1 = (uint32_t)(q1 >> (q_sh + 32)) & 0xFFFFu;
-            int sa0 = __vcmpne4((int)(unpack_ksigns((uint8_t)(ql0 >> 9)) & smask), 0);
-            int sa2 = __vcmpne4((int)(unpack_ksigns((uint8_t)(qh0 >> 9)) & smask), 0);
-            int sa1 = __vcmpne4((int)(unpack_ksigns((uint8_t)(ql1 >> 9)) & smask), 0);
-            int sa3 = __vcmpne4((int)(unpack_ksigns((uint8_t)(qh1 >> 9)) & smask), 0);
-            uint32_t a0 = iq_sign4_apply((uint32_t)(g_u32[(ql0 & 0x1FFu) * 2 + wh]), (uint32_t)sa0);
-            uint32_t a2 = iq_sign4_apply((uint32_t)(g_u32[(qh0 & 0x1FFu) * 2 + wh]), (uint32_t)sa2);
-            uint32_t a1 = iq_sign4_apply((uint32_t)(g_u32[(ql1 & 0x1FFu) * 2 + wh]), (uint32_t)sa1);
-            uint32_t a3 = iq_sign4_apply((uint32_t)(g_u32[(qh1 & 0x1FFu) * 2 + wh]), (uint32_t)sa3);
+            uint32_t v0s = (uint8_t)(ql0 >> 9), v2s = (uint8_t)(qh0 >> 9);
+            uint32_t v1s = (uint8_t)(ql1 >> 9), v3s = (uint8_t)(qh1 >> 9);
+            uint32_t a0 = iq2_sign4_apply_packed((uint32_t)(g_u32[(ql0 & 0x1FFu) * 2 + wh]), v0s, wh);
+            uint32_t a2 = iq2_sign4_apply_packed((uint32_t)(g_u32[(qh0 & 0x1FFu) * 2 + wh]), v2s, wh);
+            uint32_t a1 = iq2_sign4_apply_packed((uint32_t)(g_u32[(ql1 & 0x1FFu) * 2 + wh]), v1s, wh);
+            uint32_t a3 = iq2_sign4_apply_packed((uint32_t)(g_u32[(qh1 & 0x1FFu) * 2 + wh]), v3s, wh);
             int soff = sub8 * 8;
             if (do0) {
                 int tg = tb0 + gid, t0 = tb0 + 2*gth, t1 = t0 + 1;
@@ -692,14 +685,12 @@ __device__ __forceinline__ void stile_kbx_mma_2x8_smem(
             float dw0 = d0 * (0.5f + (float)(aux0 >> 28)) * 0.25f;
             float dw1 = d1 * (0.5f + (float)(aux1 >> 28)) * 0.25f;
             uint32_t q0 = st->q[sub8][gid], q1 = st->q[sub8][gid + 8];
-            int sa0 = __vcmpne4((int)(unpack_ksigns((uint8_t)(aux0 >> sh_lo)) & smask), 0);
-            int sa2 = __vcmpne4((int)(unpack_ksigns((uint8_t)(aux0 >> sh_hi)) & smask), 0);
-            int sa1 = __vcmpne4((int)(unpack_ksigns((uint8_t)(aux1 >> sh_lo)) & smask), 0);
-            int sa3 = __vcmpne4((int)(unpack_ksigns((uint8_t)(aux1 >> sh_hi)) & smask), 0);
-            uint32_t a0 = iq_sign4_apply((uint32_t)(g_u32[(((q0 >>  q_sh      ) & 0xFFu) * 2) + wh]), (uint32_t)sa0);
-            uint32_t a2 = iq_sign4_apply((uint32_t)(g_u32[(((q0 >> (q_sh + 16)) & 0xFFu) * 2) + wh]), (uint32_t)sa2);
-            uint32_t a1 = iq_sign4_apply((uint32_t)(g_u32[(((q1 >>  q_sh      ) & 0xFFu) * 2) + wh]), (uint32_t)sa1);
-            uint32_t a3 = iq_sign4_apply((uint32_t)(g_u32[(((q1 >> (q_sh + 16)) & 0xFFu) * 2) + wh]), (uint32_t)sa3);
+            uint32_t v0s = (uint8_t)(aux0 >> sh_lo), v2s = (uint8_t)(aux0 >> sh_hi);
+            uint32_t v1s = (uint8_t)(aux1 >> sh_lo), v3s = (uint8_t)(aux1 >> sh_hi);
+            uint32_t a0 = iq2_sign4_apply_packed((uint32_t)(g_u32[(((q0 >>  q_sh      ) & 0xFFu) * 2) + wh]), v0s, wh);
+            uint32_t a2 = iq2_sign4_apply_packed((uint32_t)(g_u32[(((q0 >> (q_sh + 16)) & 0xFFu) * 2) + wh]), v2s, wh);
+            uint32_t a1 = iq2_sign4_apply_packed((uint32_t)(g_u32[(((q1 >>  q_sh      ) & 0xFFu) * 2) + wh]), v1s, wh);
+            uint32_t a3 = iq2_sign4_apply_packed((uint32_t)(g_u32[(((q1 >> (q_sh + 16)) & 0xFFu) * 2) + wh]), v3s, wh);
             int soff = sub8 * 8;
             if (do0) {
                 int tg = tb0 + gid, t0 = tb0 + 2*gth, t1 = t0 + 1;
