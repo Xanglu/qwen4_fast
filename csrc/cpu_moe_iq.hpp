@@ -306,6 +306,14 @@ static inline void pin_current_thread_cpu(int cpu_id) {
 #elif defined(_WIN32)
     if (cpu_id < 0 || cpu_id >= 64) return;
     (void)SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << cpu_id);
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#if defined(THREAD_POWER_THROTTLING_CURRENT_VERSION)
+    THREAD_POWER_THROTTLING_STATE qos{};
+    qos.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    qos.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    qos.StateMask = 0;
+    (void)SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &qos, sizeof(qos));
+#endif
 #else
     (void)cpu_id;
 #endif
@@ -1322,6 +1330,10 @@ struct HybridCpuMoEPool {
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
+    static inline void h_prefetch_tile(const void* p, size_t bytes) {
+        const char* c = reinterpret_cast<const char*>(p);
+        for (size_t o = 0; o < bytes; o += 64) _mm_prefetch(c + o, _MM_HINT_T0);
+    }
 #if defined(__GNUC__) || defined(__clang__)
     __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma")))
 #endif
@@ -1344,6 +1356,10 @@ struct HybridCpuMoEPool {
 
         if (gtype == GGML_TYPE_IQ3_S) {
             const s8tc_stile_iq3_s* tiles = reinterpret_cast<const s8tc_stile_iq3_s*>(base) + st0;
+        if (kbx_beg < kbx_end) {
+            h_prefetch_tile(&tiles[kbx_beg], sizeof(tiles[0]));
+            if (kbx_beg + 1 < kbx_end) h_prefetch_tile(&tiles[kbx_beg + 1], sizeof(tiles[0]));
+        }
             const __m512i zero512 = _mm512_setzero_si512();
             const __m512i bcast4 = _mm512_load_si512(reinterpret_cast<const void*>(shuf_bcast4));
             const __m512i bitbytes = _mm512_load_si512(reinterpret_cast<const void*>(sign_bit_byte));
@@ -1353,6 +1369,7 @@ struct HybridCpuMoEPool {
             for (int t = 0; t < m; ++t) accv[t] = zerof;
             for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
                 const s8tc_stile_iq3_s& st = tiles[kbx];
+                if (kbx + 2 < kbx_end) h_prefetch_tile(&tiles[kbx + 2], sizeof(tiles[0]));
                 const __m512 drv = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.d[0])));
                 const __m512i scv = _mm512_loadu_si512(reinterpret_cast<const void*>(&st.sc[0]));
                 for (int sub8 = 0; sub8 < 8; ++sub8) {
@@ -1404,6 +1421,10 @@ struct HybridCpuMoEPool {
                 _mm512_storeu_ps(&acc[t][0], accv[t]);
         } else if (gtype == GGML_TYPE_IQ2_S) {
             const s8tc_stile_iq2_s* tiles = reinterpret_cast<const s8tc_stile_iq2_s*>(base) + st0;
+        if (kbx_beg < kbx_end) {
+            h_prefetch_tile(&tiles[kbx_beg], sizeof(tiles[0]));
+            if (kbx_beg + 1 < kbx_end) h_prefetch_tile(&tiles[kbx_beg + 1], sizeof(tiles[0]));
+        }
             const __m512i zero512 = _mm512_setzero_si512();
             const __m512 zerof = _mm512_setzero_ps();
             const __m512i bcast4 = _mm512_load_si512(reinterpret_cast<const void*>(shuf_bcast4));
@@ -1415,6 +1436,7 @@ struct HybridCpuMoEPool {
             for (int t = 0; t < m; ++t) accv[t] = zerof;
             for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
                 const s8tc_stile_iq2_s& st = tiles[kbx];
+                if (kbx + 2 < kbx_end) h_prefetch_tile(&tiles[kbx + 2], sizeof(tiles[0]));
                 const __m512 drv = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.d[0])));
                 for (int sub8 = 0; sub8 < 8; ++sub8) {
                     const int blk_k = kbx * 8 + sub8;
@@ -1465,6 +1487,10 @@ struct HybridCpuMoEPool {
                 _mm512_storeu_ps(&acc[t][0], accv[t]);
         } else if (gtype == GGML_TYPE_IQ2_XS) {
             const s8tc_stile_iq2_xs* tiles = reinterpret_cast<const s8tc_stile_iq2_xs*>(base) + st0;
+        if (kbx_beg < kbx_end) {
+            h_prefetch_tile(&tiles[kbx_beg], sizeof(tiles[0]));
+            if (kbx_beg + 1 < kbx_end) h_prefetch_tile(&tiles[kbx_beg + 1], sizeof(tiles[0]));
+        }
             const __m512i zero512 = _mm512_setzero_si512();
             const __m512 zerof = _mm512_setzero_ps();
             const __m512i bcast4 = _mm512_load_si512(reinterpret_cast<const void*>(shuf_bcast4));
@@ -1478,6 +1504,7 @@ struct HybridCpuMoEPool {
             for (int t = 0; t < m; ++t) accv[t] = zerof;
             for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
                 const s8tc_stile_iq2_xs& st = tiles[kbx];
+                if (kbx + 2 < kbx_end) h_prefetch_tile(&tiles[kbx + 2], sizeof(tiles[0]));
                 const __m512 drv = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.d[0])));
                 for (int sub8 = 0; sub8 < 8; ++sub8) {
                     const int blk_k = kbx * 8 + sub8;
@@ -1527,6 +1554,10 @@ struct HybridCpuMoEPool {
                 _mm512_storeu_ps(&acc[t][0], accv[t]);
         } else if (gtype == GGML_TYPE_IQ2_XXS) {
             const s8tc_stile_iq2_xxs* tiles = reinterpret_cast<const s8tc_stile_iq2_xxs*>(base) + st0;
+        if (kbx_beg < kbx_end) {
+            h_prefetch_tile(&tiles[kbx_beg], sizeof(tiles[0]));
+            if (kbx_beg + 1 < kbx_end) h_prefetch_tile(&tiles[kbx_beg + 1], sizeof(tiles[0]));
+        }
             const __m512i zero512 = _mm512_setzero_si512();
             const __m512 zerof = _mm512_setzero_ps();
             const __m512i bcast4 = _mm512_load_si512(reinterpret_cast<const void*>(shuf_bcast4));
@@ -1539,6 +1570,7 @@ struct HybridCpuMoEPool {
             for (int t = 0; t < m; ++t) accv[t] = zerof;
             for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
                 const s8tc_stile_iq2_xxs& st = tiles[kbx];
+                if (kbx + 2 < kbx_end) h_prefetch_tile(&tiles[kbx + 2], sizeof(tiles[0]));
                 const __m512 drv = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.d[0])));
                 for (int sub8 = 0; sub8 < 8; ++sub8) {
                     const int blk_k = kbx * 8 + sub8;
@@ -1589,6 +1621,10 @@ struct HybridCpuMoEPool {
                 _mm512_storeu_ps(&acc[t][0], accv[t]);
         } else if (gtype == GGML_TYPE_IQ1_S) {
             const s8tc_stile_iq1_s* tiles = reinterpret_cast<const s8tc_stile_iq1_s*>(base) + st0;
+        if (kbx_beg < kbx_end) {
+            h_prefetch_tile(&tiles[kbx_beg], sizeof(tiles[0]));
+            if (kbx_beg + 1 < kbx_end) h_prefetch_tile(&tiles[kbx_beg + 1], sizeof(tiles[0]));
+        }
             const __m512i zero512 = _mm512_setzero_si512();
             const __m512 zerof = _mm512_setzero_ps();
             const __m512i m0f = _mm512_set1_epi32(0x0F0F0F0F);
@@ -1601,6 +1637,7 @@ struct HybridCpuMoEPool {
             for (int t = 0; t < m; ++t) accv[t] = zerof;
             for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
                 const s8tc_stile_iq1_s& st = tiles[kbx];
+                if (kbx + 2 < kbx_end) h_prefetch_tile(&tiles[kbx + 2], sizeof(tiles[0]));
                 const __m512 drv = _mm512_mul_ps(
                     _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.d[0]))),
                     _mm512_set1_ps(0.125f));
@@ -1658,6 +1695,10 @@ struct HybridCpuMoEPool {
                 _mm512_storeu_ps(&acc[t][0], accv[t]);
         } else if (gtype == GGML_TYPE_IQ1_M) {
             const s8tc_stile_iq1_m* tiles = reinterpret_cast<const s8tc_stile_iq1_m*>(base) + st0;
+        if (kbx_beg < kbx_end) {
+            h_prefetch_tile(&tiles[kbx_beg], sizeof(tiles[0]));
+            if (kbx_beg + 1 < kbx_end) h_prefetch_tile(&tiles[kbx_beg + 1], sizeof(tiles[0]));
+        }
             const __m512i zero512 = _mm512_setzero_si512();
             const __m512 zerof = _mm512_setzero_ps();
             const __m512i m0f = _mm512_set1_epi32(0x0F0F0F0F);
@@ -1671,6 +1712,7 @@ struct HybridCpuMoEPool {
             for (int t = 0; t < m; ++t) accv[t] = zerof;
             for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
                 const s8tc_stile_iq1_m& st = tiles[kbx];
+                if (kbx + 2 < kbx_end) h_prefetch_tile(&tiles[kbx + 2], sizeof(tiles[0]));
                 __m512i s0 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.sc[0][0])));
                 __m512i s1 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.sc[1][0])));
                 __m512i s2 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.sc[2][0])));
@@ -1743,6 +1785,10 @@ struct HybridCpuMoEPool {
                 _mm512_storeu_ps(&acc[t][0], accv[t]);
         } else { // GGML_TYPE_IQ3_XXS
             const s8tc_stile_iq3_xxs* tiles = reinterpret_cast<const s8tc_stile_iq3_xxs*>(base) + st0;
+        if (kbx_beg < kbx_end) {
+            h_prefetch_tile(&tiles[kbx_beg], sizeof(tiles[0]));
+            if (kbx_beg + 1 < kbx_end) h_prefetch_tile(&tiles[kbx_beg + 1], sizeof(tiles[0]));
+        }
             const __m512i zero512 = _mm512_setzero_si512();
             const __m512 zerof = _mm512_setzero_ps();
             const __m512i bcast4 = _mm512_load_si512(reinterpret_cast<const void*>(shuf_bcast4));
@@ -1753,6 +1799,7 @@ struct HybridCpuMoEPool {
             for (int t = 0; t < m; ++t) accv[t] = zerof;
             for (int kbx = kbx_beg; kbx < kbx_end; ++kbx) {
                 const s8tc_stile_iq3_xxs& st = tiles[kbx];
+                if (kbx + 2 < kbx_end) h_prefetch_tile(&tiles[kbx + 2], sizeof(tiles[0]));
                 const __m512 drv = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(&st.d[0])));
                 for (int sub8 = 0; sub8 < 8; ++sub8) {
                     const int blk_k = kbx * 8 + sub8;
@@ -3119,8 +3166,10 @@ __global__ void __launch_bounds__(32) k_hybrid_wait_cpu_iq(
         uint32_t exp_seq = d_expected_seq[0];
         if (exp_seq != 0u) {
             uint32_t cur = 0u;
+            int spins = 0;
             do {
                 asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(cur) : "l"(&doorbell->cpu_seq) : "memory");
+                if (cur != exp_seq && ++spins > 32) { __nanosleep(64); spins = 32; }
             } while (cur != exp_seq);
         }
     }

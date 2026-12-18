@@ -2200,63 +2200,66 @@ __global__ void __launch_bounds__(128) k_qsa_kv_cache_prefetch_iq(
     const uint8_t* const* __restrict__ pool_slot, const int32_t* const* __restrict__ tags_slot,
     int sets, int kv_vram_cap
 ) {
-    // One block per (token, selected group rank): high host-read parallelism.
-    // Two-way set-associative page cache with in-flight group tags -(g+3)
-    // (never equal a valid g>=0), so duplicate CTAs skip without spinning.
+    // One block per selected group rank k, looping over the B verify tokens.
+    // Duplicate groups across tokens are detected by the tag protocol; host
+    // read parallelism stays high across the 512 rank blocks while block
+    // dispatch drops 8x (512 vs 4096 launches per QSA layer).
     int k = blockIdx.x;
-    int b = blockIdx.y;
-    if (k >= n_slots || b >= B) return;
+    if (k >= n_slots) return;
     int base_pos = (d_base_pos != nullptr) ? d_base_pos[0] : base_pos_imm;
     if (base_pos <= kv_vram_cap) return;             // nothing beyond int8 prefix yet
-    int g = topk_grp[(size_t)b * 512 + k];
-    if (g < 0) return;
-    if ((g << 2) < kv_vram_cap) return;              // covered by int8 prefix
-    if ((g << 2) + 3 >= base_pos) return;            // don't cache unstable frontier
     uint8_t* pool = (pool_slot != nullptr) ? const_cast<uint8_t*>(*pool_slot) : nullptr;
     int32_t* tags = (tags_slot != nullptr) ? const_cast<int32_t*>(*tags_slot) : nullptr;
     if (pool == nullptr || tags == nullptr || sets <= 0) return;
-    uint32_t h = (uint32_t)g * 2654435761u; h ^= h >> 15;
-    int set = (int)(h & (uint32_t)(sets - 1));
-    int32_t* t0 = &tags[set * 2];
-    int32_t* t1 = t0 + 1;
     int tid = threadIdx.x;
     __shared__ int s_claim;
-    if (tid == 0) {
-        const int32_t inflight = -(g + 3);
-        int claim = -1;
-        int first = (int)((h >> 16) & 1u);
-        for (int w = 0; w < 2; ++w) {
-            int way = first ^ w;
-            int32_t* t = (way == 0) ? t0 : t1;
-            int32_t o = *t;
-            if (o == g) { claim = 2; break; }          // already cached
-            if (o == inflight) { claim = -1; break; }  // same group being filled elsewhere
-            if (o < -2) continue;                      // other group in-flight -> try other way
-            if (atomicCAS(t, o, inflight) == o) { claim = way; break; }
+    for (int b = 0; b < B; ++b) {
+        int g = topk_grp[(size_t)b * 512 + k];
+        if (g < 0) continue;
+        if ((g << 2) < kv_vram_cap) continue;        // covered by int8 prefix
+        if ((g << 2) + 3 >= base_pos) continue;      // don't cache unstable frontier
+        uint32_t h = (uint32_t)g * 2654435761u; h ^= h >> 15;
+        int set = (int)(h & (uint32_t)(sets - 1));
+        int32_t* t0 = &tags[set * 2];
+        int32_t* t1 = t0 + 1;
+        if (tid == 0) {
+            const int32_t inflight = -(g + 3);
+            int claim = -1;
+            int first = (int)((h >> 16) & 1u);
+            for (int w = 0; w < 2; ++w) {
+                int way = first ^ w;
+                int32_t* t = (way == 0) ? t0 : t1;
+                int32_t o = *t;
+                if (o == g) { claim = 2; break; }          // already cached
+                if (o == inflight) { claim = -1; break; }  // same group being filled elsewhere
+                if (o < -2) continue;                      // other group in-flight -> try other way
+                if (atomicCAS(t, o, inflight) == o) { claim = way; break; }
+            }
+            s_claim = claim;
         }
-        s_claim = claim;
-    }
-    __syncthreads();
-    int claim = s_claim;
-    if (claim == 0 || claim == 1) {
-        int slot = set * 2 + claim;
-        uint8_t* dst = pool + (size_t)slot * KV_PAGE_BYTES;
-        const uint4* ku = reinterpret_cast<const uint4*>(k_hi + (size_t)g * 1024);
-        const uint4* vu = reinterpret_cast<const uint4*>(v_hi + (size_t)g * 1024);
-        uint4* du = reinterpret_cast<uint4*>(dst);
-        // 128 threads: 64 x 16B K + 64 x 16B V in one parallel step.
-        if (tid < 64) du[tid] = ku[tid];
-        else          du[tid] = vu[tid - 64];
-        if (tid < 16) {
-            const uint4* su = (tid < 8)
-                ? reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(ks_hi) + (size_t)g * 128)
-                : reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(vs_hi) + (size_t)g * 128);
-            reinterpret_cast<uint4*>(dst + 2048)[tid] = su[tid & 7];
-        }
-        // Make every thread's page stores visible before publishing the tag.
-        __threadfence();
         __syncthreads();
-        if (tid == 0) atomicExch((claim == 0) ? t0 : t1, g);
+        int claim = s_claim;
+        if (claim == 0 || claim == 1) {
+            int slot = set * 2 + claim;
+            uint8_t* dst = pool + (size_t)slot * KV_PAGE_BYTES;
+            const uint4* ku = reinterpret_cast<const uint4*>(k_hi + (size_t)g * 1024);
+            const uint4* vu = reinterpret_cast<const uint4*>(v_hi + (size_t)g * 1024);
+            uint4* du = reinterpret_cast<uint4*>(dst);
+            // 128 threads: 64 x 16B K + 64 x 16B V in one parallel step.
+            if (tid < 64) du[tid] = ku[tid];
+            else          du[tid] = vu[tid - 64];
+            if (tid < 16) {
+                const uint4* su = (tid < 8)
+                    ? reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(ks_hi) + (size_t)g * 128)
+                    : reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(vs_hi) + (size_t)g * 128);
+                reinterpret_cast<uint4*>(dst + 2048)[tid] = su[tid & 7];
+            }
+            // Make every thread's page stores visible before publishing the tag.
+            __threadfence();
+            __syncthreads();
+            if (tid == 0) atomicExch((claim == 0) ? t0 : t1, g);
+        }
+        __syncthreads();
     }
 }
 

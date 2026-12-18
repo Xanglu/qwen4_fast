@@ -4072,7 +4072,7 @@ struct Qwen4IQEngine {
                     }
                     topk_arg = d_qsa_topk;
                     if (kv_prefix_i8 && kv_pool_sets > 0 && B <= 8) {
-                        k_qsa_kv_cache_prefetch_iq<<<dim3(512, B), 128, 0, stream>>>(
+                        k_qsa_kv_cache_prefetch_iq<<<dim3(512, 1), 128, 0, stream>>>(
                             topk_arg, B, 512, pos_ptr, pos_imm,
                             reinterpret_cast<const uint8_t*>(d_k_cache_hi[qi]),
                             reinterpret_cast<const uint8_t*>(d_v_cache_hi[qi]),

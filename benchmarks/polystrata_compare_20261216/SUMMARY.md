@@ -629,3 +629,30 @@ Validation:
 - Long-output 1:1 parity: 3,072/3,072 tokens identical to PolyStrata (`parity_long_fix66.log`, `ALL_1TO1: True`).
 - Exact IDs unchanged (fill `271 727 1817 36040 74830 11 3136 20759`, suffix `427 303 7189 25 198 285 2702 1373`).
 - Receipts: `fix60.log`, `fix61.log`, `fix66.log`, `parity_edge_fix66.log`, `parity_long_fix66.log`, `parity_long_fix66_compare.log`; `experiments.tsv` (exp025).
+
+
+## Wave 12: KV prefetch dedupe + CPU stile prefetch + Windows QoS/wait backoff (2026-12-17)
+
+- `k_qsa_kv_cache_prefetch_iq`: one block per selected group rank k (512 blocks) looping over
+  B verify tokens instead of dim3(512,B)=4096 blocks/layer; documented tag/in-flight protocol
+  and loop-end barrier. 36 regs, STACK:0.
+- `stile_rows16_avx512`: `_mm_prefetch` first two tiles and next-2 tiles in all 7 IQ branches.
+- Windows CPU pool workers: `THREAD_PRIORITY_HIGHEST` + `ThreadPowerThrottling` execution-speed
+  opt-out; `k_hybrid_wait_cpu_iq`: `__nanosleep(64)` backoff after 32 probes.
+
+Latest clean saved run (`fix67.log`, desktop GPU loaded ~0.85 GiB VRAM, free decode VRAM 0.84-0.86 GiB):
+
+| Metric | fix66 (previous) | fix67 (this commit) |
+|---|---:|---:|
+| Fill 26K PP | 5378.0 tok/s | 5400.4 tok/s (contention-limited) |
+| Fill 55K PP | 5365.3 tok/s | 5391.8 tok/s |
+| Suffix 26K PP | 5139.5 tok/s | 5175.1 tok/s |
+| Suffix 55K PP | 5173.6 tok/s | 5175.2 tok/s |
+| Decode max-new8 fill/suffix @26K | 206.1 / 254.0 tok/s | **206.6 / 260.1 tok/s** |
+| Decode max-new8 fill/suffix @55K | 264.0 / 270.5 tok/s | **262.9 / 305.3 tok/s** |
+| Long parity n=1024 decode | 371.3 / 376.5 / 365.4 tok/s | **378.6 / 381.3 / 373.0 tok/s** |
+
+Validation: edge parity 0-diff PASS (`parity_edge_fix67.log`), long parity 3072/3072
+`ALL_1TO1: True` (`parity_long_fix67.log`), exact fill/suffix IDs unchanged, `cuobjdump`
+STACK:0 on modified kernels. Receipts: `fix67.log`, `parity_edge_fix67.log`,
+`parity_long_fix67.log`, `parity_long_fix67_compare.log`; `experiments.tsv` exp026.

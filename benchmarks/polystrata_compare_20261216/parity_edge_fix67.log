@@ -1,0 +1,9 @@
+[nospec] parsed 6 prompts: 65:16tok | 67:16tok | 100:16tok | 156:16tok | 333:16tok | 16501:16tok
+[dflash2] parsed 6 prompts: 65:16tok | 67:16tok | 100:16tok | 156:16tok | 333:16tok | 16501:16tok
+[hybrid] parsed 6 prompts: 65:16tok | 67:16tok | 100:16tok | 156:16tok | 333:16tok | 16501:16tok
+PARITY OK len=65: 16 tokens 0-diff ([1345, 279, 8057, 15339, 1970, 13, 5546, 61485])
+PARITY OK len=67: 16 tokens 0-diff ([8057, 15339, 1970, 13, 5546, 61485, 13092, 1902])
+PARITY OK len=100: 16 tokens 0-diff ([61485, 13092, 1902, 20480, 4581, 3817, 47944, 3808])
+PARITY OK len=156: 16 tokens 0-diff ([61485, 13092, 1902, 20480, 4581, 3817, 47944, 3808])
+PARITY OK len=333: 16 tokens 0-diff ([12351, 13, 198, 760, 3841, 13477, 37550, 33075])
+PARITY OK len=16501: 16 tokens 0-diff ([1345, 279, 8057, 15339, 1970, 13, 5546, 61485])

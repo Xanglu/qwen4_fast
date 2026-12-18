@@ -1,0 +1,9 @@
+ours prompt count/lens: 3 [1024, 1024, 1024]
+poly prompt count/lens: 3 [1024, 1024, 1024]
+prompt0 in=28048 len ours=1024 poly=1024 match=True first_diff=None
+  first16 equal: True last8 ours: [9640, 8978, 321, 8472, 264, 7478, 19900, 314] poly: [9640, 8978, 321, 8472, 264, 7478, 19900, 314]
+prompt1 in=57048 len ours=1024 poly=1024 match=True first_diff=None
+  first16 equal: True last8 ours: [321, 8472, 264, 7478, 19900, 314, 5224, 2468] poly: [321, 8472, 264, 7478, 19900, 314, 5224, 2468]
+prompt2 in=102048 len ours=1024 poly=1024 match=True first_diff=None
+  first16 equal: True last8 ours: [2515, 652, 482, 5351, 2179, 20759, 837, 466] poly: [2515, 652, 482, 5351, 2179, 20759, 837, 466]
+ALL_1TO1: True

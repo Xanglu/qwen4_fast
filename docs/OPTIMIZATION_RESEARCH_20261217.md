@@ -1066,3 +1066,19 @@ or Restore 2611.15126; Async Attention 2612.13771; LumoTree 2609.23900; Tideway 
 `NO_NEW_2026_PAPERS`; the 2026 literature sweep is effectively exhausted for this engine. Stop
 further paper sweeps unless a new source/month appears or a specific implementation question needs
 targeted reading.
+
+
+## 15. Pending batch validated and committed (fix67, 2026-12-17)
+
+Uncommitted batch from §1.2 (KV prefetch 512x1 B-loop, AVX-512 stile prefetch, Windows worker QoS,
+wait-cpu backoff) passed:
+- Gate A edge parity 6 lengths x16 on iq2s_abl, **0-diff PASS** (`parity_edge_fix67.log`).
+- Long parity vs PolyStrata 3072/3072 **ALL_1TO1: True** (`parity_long_fix67.log`).
+- Clean pair `fix67.log`: decode n8 **206.6/260.1 @26K**, **262.9/305.3 @55K** (improved from
+  fix66 206.1/254.0 and 264.0/270.5); long n1024 decode **378.6/381.3/373.0 tok/s** (from
+  371.3/376.5/365.4). PP 5400.4/5175.1/5391.8/5175.2 contention-limited (desktop ~0.85GiB VRAM;
+  clean fix61 remains 5931-5974).
+- `cuobjdump`: kv prefetch 36 regs STACK:0, wait_cpu 8 regs STACK:0, stage<4> 40 regs STACK:0.
+- Ledgers updated (`SUMMARY.md` Wave 12, `experiments.tsv` exp026), receipts committed.
+Next: continue ranked backlog with GPU available (parallel topk, two-chunk staging, cost split,
+SpecMD/ClassLRU eviction, dense GEMV tier0, etc.).
