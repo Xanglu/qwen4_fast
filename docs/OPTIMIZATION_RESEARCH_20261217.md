@@ -910,3 +910,129 @@ Monitor/not default-safe: Ostinato 2611.11533 (static cross-layer pool), DALI 26
 (SSD), UniCache SIGMETRICS'26 (prefix eviction), Saguaro 2603.03251, SSV 2605.19893, CommitMoE
 (AAAI'26 changes routing), PSR 2610.34721, Speculating Experts 2603.19289, MoEWeaver 2612.13719,
 llama.cpp #34172.
+
+
+## 13. Exhaustive 2026 sweeps round 3 (three free sessions, 2026-12-17)
+
+New vs §3/§7-§12 only:
+
+### 13.1 Spec / KV / attention (Muse Ember Free)
+1. **CurveK throughput-curve draft-length estimation — arXiv:2612.05252 (3 Dec 2026, Alibaba)**:
+   estimates batch throughput curve directly from verifier-returned accepted-token depths per
+   position and picks k at peak; training-free, no verifier change, vLLM-validated incl mixed.
+   Fit: single-request adaptation for `graph_df_draft`/verify dispatch in `engine_iq.cu` —
+   histogram accepted depths per step, choose verify length in {1,2,4,8} by expected tokens /
+   measured cost curve fitted online; distinct from DSpark/SGLang PR#28045 (no startup profiling,
+   no confidence signal). Est. 0% board, +1-5% real-workload decode (accept 3.4-5.4); effort M
+   (per-length verify graphs exist B<=8; host-cheap/device-flag decision); parity exact (only block
+   length varies). Validate real eval tok/s/accept vs fixed T=8 + Gate A.
+2. **SpecExtend cross-model retrieval for draft KV — Findings ACL 2026 (2026.findings-acl.2153)**:
+   training-free; draft model evicts/selects its KV using target model attention scores (cross-model
+   retrieval) + hybrid tree attention for verify; up to 2.84x on 16K summarization. Distinct from
+   HiDraft (§9 target-selected pages fetched during verify) and RIFT (§11.2 budget split by
+   draft-side SnapKV): selection signal from target scores, draft keeps own compressed subset.
+   Fit: DFlash2 drafter KV ring (`DF_SLIDING_WIN=2048`) — periodically rebuild drafter-visible set
+   = recent window U target-QSA-selected distant pages (target topk groups already computed per
+   QSA layer; aggregate on host/device). Est. +0-4% decode >=32K, ~0 at 1K; effort M-L; draft-only
+   exact; validate accept-length A/B 32K/128K vs window and HiDraft-lite + Gate A.
+Monitor-only: trained drafters SoloSpec 2612.23239 (LoRA self-drafter + LiteTree), DMTP
+2611.37561+vLLM #71185 (native-MTP-first-token+DFlash2), OnlineSPEC ICML'26, SV companion-model
+verify-length, Budget-Decides-Drafter 2612.04869 (temp>0); semantic/selection-changing SemanticSpec
+EMNLP'26, FastKV ACL Findings'26, Olifant INLG'26, AgentSpec EMNLP'26, NOSA, MiniMax MSA2
+2612.07395; GDN/linear variants Solar Delta Attention 2612.08728, Ark 2612.06276, Corrected Fisher
+2612.12939, Kimi Delta Attention AMX 2612.12960, DeltaFlow 2612.06791, Unwrite 2612.04321,
+capacity theory 2612.03155/2612.18631; serving/hardware UnifiedSparse 2612.15197, ECPrefix DAC'26,
+WISP SIGMETRICS'26, vLLM Qwen4Exp DFlash2 tree-verify #72746 + aux-hidden #72364 (SM120/server,
+validates TreeSpec design), vLLM DFlash context-limit KV-slot bugfix #71874 (audited our ring
+writes window-bounded, no clamp onto live slots), vllm-ascend #23825/#25839, llama.cpp GDN
+conv/prologue fusions #33868 (+3.3% tg128; largely already fused in our conv1d/recurrence prologue;
+residual norm_gate launch can't fold trivially due cross-vtile RMS).
+
+### 13.2 Kernel / systems (Muse Ember Free)
+1. **llama.cpp PR #26079 (merged 2026-08-18)** — mvq->MMQ switch point was fixed compile-time
+   batch 8; mvq re-decodes weights per output column while MMQ decodes once, optimal crossover
+   depends on per-quant decode cost -> per-HW/per-quant switch points (K-quants gain; IQ2_XS/Q4_0
+   don't). Fit: `matmul_iq` tier dispatch keys sk4/sk8/64r on (N,K) only, not gtype; add quant
+   type dimension; IQ1 cheap (LUT), IQ3_XXS/S expensive; measure crossover per gtype B=8 on sm_86
+   for dense shapes (2048x2048, 12288x2048, 512x2048). Est. 0-3% dense GEMV time; zero if current
+   tiers optimal; effort S env-gated table; only adopt tiers proven bit-identical per gtype.
+2. **llama.cpp PR #33791 (merged 2026-12-06)** — when IC*KH*KW<=85 pack several output positions
+   per block (`threadIdx.y`) instead of one position/block with idle threads; their qwen4exp
+   PLE-conv im2col 7.9ms->0.39ms per 2048-token ubatch, pp32768 +4.5%, identical PPL. Fit audit
+   first: our `k_ple_dilated_conv_add_prefill_iq` is already direct 256-thread conv, not im2col;
+   applies only if PLE conv block utilization poor; likely 0% but up to ~4% prefill if pattern
+   exists; effort S-M, exact (packing positions doesn't change per-output reduction order).
+Monitor/duplicates: llama #33707 SIGMOID->SCALE->HC_POST fusion (already essentially done in
+`k_hc_combine_and_norm_injf32`), #32520/#33427 kv_rows vec + convert-only-used-rows (same family
+as §12.1-1), magic-number accumulator seed (our IQ2 integer scale trick already covers much),
+ExLlamaV3 residual INT8 GEMV (lossy vs Gate A), Selective Partial Sum Reuse 2612.22645 (HPPC
+cache hardware), PolyQ 2607.14618 (new weights, KLD territory), DAC'26 accelerators (AMBER/FuseDot/
+NVLLM/TernaInfer), CUDA 13.4 (Sep 2026) memory-pool IPC on WDDM/cuMemGetLocationInfo/green-context
+graph nodes/cgroup limits (single-process no UVM/MPS), Intel AMX/NUMA blogs (no AMX/single CCD),
+ROCm/ATOM/TurboQuant (ROCm/lossy KV), ORT #34450 WebGPU DP4A.
+
+### 13.3 Systems / serving (V4.1 Flash Free)
+1. **SGLang PR #48379 (4 Nov 2026) "qsa: copy only the context rows a prefill reads"**: marks per
+   layer packed context rows referenced by any top-k entry and copies only those rows via masked
+   UVA transfer; unread rows stay unwritten -> bit-identical (debug verifies row set). Fit:
+   compute mask from `topk_arg` before `stage_kv_layer(qi, stage_end)` in engine_iq.cu and copy
+   only selected host rows into staged KV. Est. 1-5% long cached-prefix prefill, more when PCIe
+   staging dominates; effort S-M, exact by construction; validate Gate A + staged-row diff + A/B
+   cached-prefix extend.
+2. **SGLang PR #55246 (4 Dec 2026) Qwen4 SM120 sparse-GQA prefill, GDN 8-col tiles, QSA pool
+   decode**: 16Q/2KV/head_dim256 sparse-GQA kernel one warp per query-row/KV head, m16n8k16 tiles,
+   64-wide K/V slices, 16 warps/SM; reports bit-identical output to Triton sparse GQA at
+   BLOCK_N=16; 8-column GDN value tiles reported bit-identical and ~24% faster for 4-8-token
+   verify (~1% step). Fit: tile ideas for `k_qsa_gqa8_prefill_mixed_perm`/`_i8_perm` and GDN
+   verify kernels; SM120 source port to sm86. Est. 1-4% long prefill; 0.5-1% decode; effort M-L;
+   verify FP order vs our accumulation; Gate A + zero STACK.
+3. **FrontierReplay arXiv:2611.26020 (19 Nov 2026)**: split-free exact prefix caching for hybrid
+   models; logs short window of recurrent-layer inputs while prefill runs uncut, then cross-layer
+   state-only replay kernel builds exact checkpoints at predictable structural boundaries
+   (6-37x cheaper per token than recompute, no host sync); frontier-aware retention. Fit:
+   HybridPrefixCache checkpoints at pf_chunk/exact end; add exact mid-chunk GDN/PLE-state
+   checkpoints at turn/branch boundaries via state replay. Est. +1-4% end-to-end more prefix hits/
+   fewer recomputes; effort L; parity exact (replay arithmetic must match).
+4. **vLLM PR #54637 (merged 31 Aug 2026) GDN all-mode prefix caching**: clips prefill chunks to
+   64-token grid; dense checkpoint retention; dual read/write state anchors; prev_last_scheduled_idx
+   write-anchor tracking fixes stale SSM read after draft rejection across Mamba boundary. Fit:
+   audit HybridPrefixCache 64-token save/restore, save_checkpoint, speculative rejection paths;
+   ensure read/write anchors + PLE side-state backup consistent with DFlash. Est. correctness
+   hardening + 0-2% avoided recompute; effort M; validate Gate A across draft rejection + restored
+   prefix boundary.
+5. **Myla arXiv:2612.13878 (8 Dec 2026)**: resource-constrained MoE inference treating CPU as
+   first-class compute; hardware-guided expert-granular GPU residency; reuse-aware prefill chooses
+   CPU execution vs streaming expert weights to GPU; decode keeps weights stationary; fused CPU
+   kernels + layer-granular coordination. Fit: stage_cold_batch/CPU-share logic in engine_iq.cu
+   (~4610-4835) and cpu_moe_iq.hpp; replace size-only CPU selection with token-reuse/PCIe cost
+   model. Est. 2-8% cold prefill when PCIe-bound; decode largely unchanged; effort M; exact if
+   expert math/order unchanged.
+6. **Apto arXiv:2611.01859 (1 Nov 2026)**: self-adaptive CPU-GPU hybrid MoE on shared PCs;
+   CPU/GPU claim experts from opposite ends of dual-ended queue, adapting split to contention
+   without predicting; affinity-aware scheduling + cancellable tail racing. Fit: augment static
+   cpu_share split/host doorbell for Windows desktop contention. Est. large under colocated load,
+   0-3% standalone; effort M-L; parity deterministic expert results if accumulation order fixed;
+   validate Gate A repeated under CPU load + schedule nondeterminism.
+7. **ReplaySSM arXiv:2610.13778 (9 Oct 2026)**: represents SSM state as periodic checkpoint plus
+   recent-input buffer, avoids most state writes, makes speculative rollback a buffer-pointer
+   operation, enables output-only verification without intermediate states; lower-precision
+   checkpoint variant rejected for Gate A. Fit: GDN decode/verify state updates + preconv_save/
+   branch snapshots; exact high-precision checkpoint+buffer only. Est. 0-2% decode + simpler
+   rollback/state traffic; effort M-L risk high; validate Gate A tokens/states; never quantized
+   variant default.
+8. **PageWeaver arXiv:2610.11201 (8 Oct 2026)**: KV-guided query unions for sparse attention;
+   groups queries by selected-page affinity via bounded GPU search; ID-aware two-CTA kernel keeps
+   each query's support/output ownership; 1.70x FP8 union-call speedup on H200, 3.3-7.7% online
+   regrouping on selected 64K captures. Fit: group query IDs in `k_qsa_gqa8_prefill_mixed_perm`/
+   `_i8_perm` around per-query top-k page sets + host-staged KV. Est. 1-4% long prefill; effort L;
+   support-preserving but tile reduction order can change FP -> Gate A + exact top-k set check.
+Monitor-only: llama #34959 (2-token QSA row-list unions approximate vs our exact top-k), #34386
+(our conv handles arbitrary B), #33946 (layer-wise host-expert prefill exact but needs recurrent
+replay); SGLang #50156 (PLE hugepages/stream-ordered side-state backup; Windows THP caveat),
+#55251 (deterministic tie fallback); vLLM #72099 (ROCm); ORT v1.32.0 (format not IQ); KTransformers
+#2085/#2302; MLX #1486; SlackTier 2611.13413; cuDNN Linear Attention 2611.36424; Flash-GDN2
+2612.14177; Twindex 2611.25078; IndexerStage 2611.28625; MLIPS 2610.27438; AttnEx 2612.01233;
+Multi-layer Indexer 2611.03768; Expert Tiering 2612.15161; Virtualizing KV 2612.21735; Recompute
+or Restore 2611.15126; Async Attention 2612.13771; LumoTree 2609.23900; Tideway 2611.14848; Lease
+2612.21489; Tail-Replay 2608.30310; PrefixChain 2611.40264; AutoCache 2612.03651; RankServe
+2611.31869; InferGen 2612.18018.
