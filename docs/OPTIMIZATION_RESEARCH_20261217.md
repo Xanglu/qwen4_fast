@@ -637,3 +637,160 @@ x_q8 conversion branch. Therefore T=16 requires either:
   and hybrid offsets), or
 - keep T=16 off on hybrid_offload tier.
 Linear T=8 chained DFlash on hybrid is blocked by this; do not blindly set max_verify_T=16.
+
+
+## 11. Exhaustive 2026 sweeps round 1 (three free sessions, 2026-12-17)
+
+All new vs §3/§7/§8/§9/§10; read-only research, no edits/GPU.
+
+### 11.1 Kernel / systems (Muse Ember Free)
+1. **llama.cpp PR #33331 (merged 2026-11-29)** — AVX-512 VBMI/VNNI `vec_dot` for
+   IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S: IQ2 grids via scalar loads (Zen4 gathers slow under
+   GDS mitigation), IQ3 grid via `vpermi2b` in-register tables, mask-register signs,
+   `vpdpwssd`; bit-identical, 1.15-2.29x single-thread vs AVX2, OLMoE tg128 +38%. Fit:
+   `stile_rows16_avx512` in `cpu_moe_iq.hpp` uses `_mm512_i32gather_epi32/epi64` for grid
+   lookup (exact Zen4 gather bottleneck); replace gathers with in-register permutex tables;
+   watch FP1 port contention (`vpshufd` vs `vpdpbusd`, ik_llama issue #2409). Est. CPU IQ3
+   ~2x, IQ2 ~1.3x -> 2-6% decode when CPU branch critical. Effort M, risk register pressure
+   in 16-row kernel; integer dots exact, float scale epilogue unchanged -> Gate A safe. Validate
+   with scalar-vs-kernel random-tile test (m=1..8) + Gate A.
+2. **CUDA conditional graphs / SGLang PR #46211 (2026-10-24)** — device-side SWITCH/ELSE
+   graph nodes (`cudaGraphSetConditional`) select body from device condition (e.g. commit graph
+   by n_acc without host sync/branch); SGLang captures full spec step (draft+verify+extend) as
+   one graph via child-graph splicing. Fit: decode loop graph selection/staging between
+   `graph_df_draft`/verify/commit. Est. 1-4% decode (WDDM host sync costly); effort M/L
+   (host nodes forbidden in conditional bodies; doorbell wait is kernel spin OK); same
+   kernels/order -> exact. Validate Gate A + host-sync count/step.
+3. **Lossless entropy-coded weights (measure first)** — Shannon-bound ANS arXiv:2606.15789,
+   MINE dtANS-LLM arXiv:2611.09424 (2.52x on RTX 4060 Ti at 2.24 bpw), ZipFusion Nibble
+   arXiv:2610.33719. Tile-level ANS/Nibble decode into smem inside GEMM; first offline histogram
+   actual IQ blobs + INT4 KV (already entropy-lean; expect <=10-20% not 5x BF16 headline);
+   if >=15%, repack dense/hot decode experts + matching CPU decoder. Est. 2-5% TPOT if traffic
+   -20%; effort XL; bit-exact by construction.
+4. **ADAngel OSDI'26 oracle kernel dispatch table** — offline analysis of per-(shape,bit-width)
+   strategies -> Oracle Policy Map, near-free runtime dispatch; claims 5.1x decode vs llama.cpp,
+   1.17-2.38x prefill TTFT vs TRT-LLM. Fit: formalize existing env sweeps (`STG_GU/DN_MULT`,
+   sk4/sk8 tier, tile widths) into measured table keyed by (quant,N,K,m-class) consulted by
+   launchers; est. 1-5%; effort M for table/L for generator; partial-product reconstruction
+   can reorder FP -> pin per-kernel accumulation order + Gate A.
+5. **WDDM shared-segment pinned-memory guard** — Strata issue #3725 (2026-10-22), VFlow-UMA
+   discussion #34137 (2026-12-08): every mapped pinned buffer counts against GPU shared segment
+   (~RAM/2 ≈15.6 GiB here); pinning ~14.8 GiB OOMs at startup; over-pinning starves page cache
+   (file reads 150 MB/s, decode 83->61-70). Fit: cap mapped host experts (`WinMmapUVA`/sizing in
+   `engine_iq.cu`) e.g. <=12 GiB + startup warning; 0% steady state, prevents startup OOM/cliff;
+   effort S, parity placement-only.
+6. **CUDA 13.2 transfer/host features** — `cudaMemcpyWithAttributesAsync` (single transfer L2
+   access-policy attrs), spin-wait dispatch mode for `cudaLaunchHostFunc`/graph host nodes, reduced
+   per-context local memory on WDDM R595. Fit: prefill cold-expert staging copies mark streaming
+   dst; <1% est., effort S, Gate A safe.
+Monitor: llama PR #27402 IQ panel GEMM (PPL shift 0.24%, gate >=8 tok/expert), MoeSQ 2610.02241
+(2:4 SpTC lossy/B200), BitPrefill 2611.26657 (ternary), PagedMoE 2611.03173 (SliceMoE family),
+vLLM PR #60602 FP8 QSA KV (our INT4 smaller), Event Tensor/MPK megakernel compilers, TaxBreak
+2603.12465 (diagnostic), CUTLASS SM120 repack #26704, Q4_K AVX-512 PR #34861 (draft is Q4_0/GPU),
+SGLang PR #51055 (Python staging), WDDM paging simulator.
+
+### 11.2 Spec decoding / KV / attention (Muse Ember Free)
+1. **Windowed-MTP sink residue — arXiv:2607.21535 (Jul 2026 NVIDIA; SGLang PR #32673)**:
+   StreamingLLM window + attention sink applied to draft only; training-free; +28-44% per-step
+   cost reduction at 1M ctx on GDN-MoE/Mamba2 hybrids; 2K≈4K window optimal; acceptance peaks
+   mid-window. We already use 2048 ring (`DF_SLIDING_WIN`) with no sink tokens -> add sinks +
+   sweep window. Est. 0% <=2K, +0-3% >=32K; effort S-M, draft-only exact.
+2. **Training-free verify-length scheduling — DSpark residue arXiv:2607.05147 (Jul 2026) +
+   SGLang PR #28045 + EntMTP entropy signal arXiv:2606.27550**: semi-AR drafter needs training
+   but confidence-scheduled verification (prefix-survival probs × profiled cost table) and
+   SGLang startup-profiled `E[tokens|k]/cost(k)` are training-free; distinct from EVICT/AMTP.
+   Fit: real workload accept 3.4-5.4, skip low-survival tail tokens saves verify cost. Est.
+   +2-8% real-workload decode (0% board); effort M-L (per-length verify graphs, cost profiling);
+   parity exact (same verify acceptance rule).
+3. **DoSA certified indexer screening arXiv:2610.13990 (Sep 2026) + HPC-Ops Top-K
+   arXiv:2609.08450**: seed-set threshold lower bound + per-candidate score upper-bound
+   certificate rejects ~97% keys before full scoring; exact same Top-K by score (common tie
+   order), 2.74x indexer vs SGLang, 1.94x TTFT @1M. Fit: our prefill scorer+topk only ~12.8/577
+   ms at 26K but grows ~10x at 256K; scores sum nonnegative terms -> bound needs per-group key
+   norms stored at KV append. Est. +5-15% prefill >=128K, 0-2% decode; effort L; parity
+   exact vs true score Top-K, but our topk is bin-quantized with index tie-break -> screening
+   must map to bin-space semantics or external PolyStrata long parity breaks (self Gate A still
+   passes). Validate set-identity vs current kernel incl ties/zeros first.
+4. **RIFT draft-KV refresh arXiv:2610.31098 (Oct 2026 NVIDIA)**: training-free RIFT-stat splits
+   draft KV budget rho recent + (1-rho) prefill-selected distant tokens, refreshed during decode
+   to fight decode staleness; >98% full-cache acceptance at 32K with 8K budget. Fit: upgrade
+   DFlash2 pure 2048 sliding window with distant selected subset. Est. 0-5% long-context decode;
+   effort M-L, draft-only exact.
+5. **IndexCache-as-predictor residue arXiv:2603.12201 (Mar 2026)**: paper reuses Top-K across QSA
+   layers (75% indexer removed, lossy); exact transferable piece = cross-layer selection
+   similarity as host-KV page-prefetch predictor (exact indexer+topk still run; ECHO-like new
+   predictor source from previous QSA layer selections during GDN compute). Fit:
+   `k_qsa_kv_cache_prefetch_iq`, `stage_kv_layer`. Est. +0-3% >16K; effort M; placement-only exact.
+6. **LiteTopK fused sample-filter-select arXiv:2607.11976 (Jul 2026; vLLM PR #60618, SGLang
+   PR #46434/#49807)**: conservative variant exact-by-score Top-K (sample threshold lower bound);
+   1.49x prefill @1M on B200. Fit: prefill batched scorer materializes scores then topk rescans
+   3x -> fusion avoids materialization. Est. +2-6% prefill >=55K; effort L; parity caveat: tie
+   rule differs and >256-wide bins can leave quota at -1 in candidate kernel -> set differs from
+   deterministic bin+index; adopt only with explicit parity decision/audit.
+Monitor/rejected: training-required drafters (AngelSpec/DFly 2607.25852, DSpark, DFly2
+2611.34776, StrongDrafts 2608.30252, SparDA Forecast, LTD 2603.01639, Acceptance-Aware
+2609.24150, Osprey 2609.09338, Soft-MTP 2610.38331, Uni-LaSpec 2611.01617, ForeSpark/APEX/D-Cut
+schedulers); selection-changing/lossy (HISA 2603.28458, MISA 2605.07363, Dustin sparse verify
+ICML'26 2606.24957, STS 2605.15508, vAttention ICLR'26, FASA/RESA/Tactic/SeerAttention-R/
+ThinKV/AMS/SpectralKV/MoEZip/IceCache/LookaheadKV, Louver/DisSparse top-p, EMNLP'26 sparse
+verification, verifier-skipping 2608.14787, quantized draft KV 2611.20565); hardware/multi-GPU
+(SADDLE/PIM, SwiftSpec, Spexis, SMOOTH, SpecStream, Adaptive DHiSparse, SparseSpec/Vegas, FreeKV,
+TreeInCall NPU, FlashMLA SM100/Ascend).
+
+### 11.3 Systems / serving (V4.1 Flash Free)
+1. **LeanSparse arXiv:2611.04671 (3 Nov 2026)**: native sparse attention serving on
+   DeepSeek-V4-Flash; prefill streams layer histories through two reusable GPU buffers overlapping
+   next-layer load with compute; decode coarse-to-fine indexer search (compact reps -> refine
+   original indexer keys for candidates), separate reused indexer/KV caches; claims 2.95x
+   concurrency/2.14x decode over HiSparse at 950K. Fit: `ensure_kv_stage`/`stage_kv_layer` single
+   large `d_kv_stage` copy on stream -> two rolling buffers overlap layer qi+1 with qi compute;
+   est. +2-6% long-context prefill/lower peak VRAM; effort M/L; rolling placement exact, coarse
+   indexer exact only if top-k/tie order preserved.
+2. **Fewer Expert Transfers Without Changing Routing arXiv:2611.15842 (11 Nov 2026; NeurIPS
+   AXIOM workshop)**: Belady evict expert whose next use farthest in future with routing intact,
+   no quality loss; real CPU->GPU copy measurements OLMoE-1B-7B/L40S: 2.1x fewer copies than LRU,
+   within 3.5% of optimum; next 16 tokens demand recovers 96% of reduction (past-count 27%).
+   Fit: `maybe_adapt_vram_cache` victim by lowest EMA -> add next-use distance; DFlash2 verify
+   evaluates router top-8 across up-to-8-node draft block each step as short-horizon demand;
+   keep paced stream_adapt buckets. Est. +1-4% decode if swaps stall; effort S/M, risk
+   async WAR, placement-only exact. Validate Gate A + `_adapt_ms`/copy bytes/hit rate.
+3. **Sieve arXiv:2612.11674 (7 Dec 2026)**: adaptive late materialization FP8 KV for sparse
+   prefill; append prefill only 5-31% of 64K-208K context read, each entry selected by ~11
+   queries; choose on-GPU union-of-selections vs whole-context conversion, hide conversion in
+   dedicated warp group of persistent attention kernel. Fit: `stage_kv_layer` stages whole
+   spilled range per QSA layer; apply union-vs-whole to INT4/INT8 host KV on append prefills to
+   avoid staging untouched history; est. +2-6% long-context append prefill; effort M; values
+   unchanged but dequant/reduction order & top-k ties must match.
+4. **Norn arXiv:2611.32295 (24 Nov 2026)**: context-length-aware offloaded inference; offline
+   profiling builds sublayer compute-assignment + weight/KV placement plans with switching points
+   as context grows; operator-major chunked prefill avoids repeated weight transfers and auto
+   chunk size; claims 16.8x over Pipelined Sharding. Fit: `maybe_adapt_vram_cache` has no
+   context-length-indexed plan; add context-length switching table for VRAM expert/KV split and
+   chunk sizing. Est. +2-5% long ctx; effort M/L; placement/transfer-only exact.
+5. **DraftBridge arXiv:2612.23924 (15 Dec 2026)**: drafter-agnostic retrieval extension (DFlash
+   tested): host draft prefixes become exact-match queries into prompt/committed output; retrieved
+   continuations merge with host candidates into shared-prefix tree under common verify budget;
+   skip host draft when retrieval available and drafting costly; 1.05-3.83x over unmodified hosts
+   on CanItEdit/HumanEvalFix. Fit: `SuffixHintIQ` only grafts 6-11-gram suffix matches into 8-node
+   tree; extend exact-match retrieval to prompt/committed output + multiple continuations in tree
+   budget. Est. +1-4% code-agentic; effort M, proposals only exact.
+6. **FOLD arXiv:2610.20392 (14 Oct 2026)**: training-free long-context speculative decoding;
+   exact local positions, all distant entries as far memory at one shared position, sharpen
+   attention within far memory and separate far memory weight; six drafter-target pairs up to
+   256K, best 2.08x->4.22x over AR. Fit: DFlash2 `DF_SLIDING_WIN=2048`; implement far-memory
+   attention in drafter without target-selected page staging; est. +2-5% long-context decode;
+   effort M, draft-only exact.
+7. **BraidKV arXiv:2612.16196 (10 Dec 2026)**: bandwidth-demand-aware KV placement for agentic
+   serving; placement by required loading speed rather than reuse probability; split KV blocks
+   across HBM/DRAM/SSD to keep concurrent loading ahead of prefill; predict loading budgets from
+   tool calls; evict least-stall blocks; claims GPU stall -90.7%, better TTFT. Fit:
+   `ensure_kv_stage`/`stage_kv_layer` + `HybridPrefixCache` + kv_vram_cap + page cache; use
+   per-layer compute vs 25 GB/s to choose prefix vs host; est. +1-4% long-context prefill; exact.
+Monitor: FlashOffloading 2611.07542 (Ascend/PD), KVSeal 2611.40469/LoomKV 2611.32954 (BF16/FP8
+compression, already INT4/INT8), Interlace 2612.20381 (host KV lifetime/reclamation), Draft-tree
+oracle 2612.18604 (8-node too small), TESS 2612.14213 (template draft, covered by SuffixHint),
+TripleKV 2611.25112 (SSD prefetch), MFlashKV 2612.09588 (trained), SparseHBF 2612.15728/PACER
+2612.02987 (HBF/flash hw), Rimuru 2610.40305 (serving allocator), TableTune 2610.38968/DRelay
+2610.01439/RebaseKV 2611.35764/SpecSched 2612.19820/JS2 2611.38629 (batching/multi-agent/trained),
+JustFit 2609.17475 (MLX), TileKV 2612.12029 (Intel AMX), BitExact 2612.14014 (slower), KVCC
+2612.16243 (compiler, no kernel gain).
