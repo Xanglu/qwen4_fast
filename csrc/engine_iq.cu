@@ -735,6 +735,7 @@ struct Qwen4IQEngine {
     uint32_t     pf_class_seq = 0;
     cudaEvent_t  ev_adapt_dma = nullptr;
     cudaEvent_t  ev_stage_fork = nullptr;
+    cudaEvent_t  ev_stage_half = nullptr;
     cudaEvent_t  ev_stage_join = nullptr;
     bool         adapt_dma_pending = false;
     bool         adapt_async_busy = false;
@@ -1928,6 +1929,7 @@ struct Qwen4IQEngine {
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_pf_Adone, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_adapt_dma, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_half, cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_stage_join, cudaEventDisableTiming));
         { const char* hp = std::getenv("QWEN4_HOST_POLL");
           if (!(hp && hp[0] == '0') && cudaHostAlloc(reinterpret_cast<void**>(&h_poll), sizeof(HostPollBuf), cudaHostAllocMapped) == cudaSuccess) {
@@ -2666,9 +2668,9 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_step_exp_hits, NUM_LAYERS * NUM_EXPERTS * sizeof(int32_t)));
             CUDA_CHECK(cudaMemset(d_step_exp_hits, 0, NUM_LAYERS * NUM_EXPERTS * sizeof(int32_t)));
             CUDA_CHECK(cudaMalloc(&d_doorbell_seq,     sizeof(uint32_t)));
-            CUDA_CHECK(cudaMalloc(&d_doorbell_exp_seq, 3 * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMalloc(&d_doorbell_exp_seq, 4 * sizeof(uint32_t)));
             CUDA_CHECK(cudaMemset(d_doorbell_seq,     0, sizeof(uint32_t)));
-            CUDA_CHECK(cudaMemset(d_doorbell_exp_seq, 0, 3 * sizeof(uint32_t)));
+            CUDA_CHECK(cudaMemset(d_doorbell_exp_seq, 0, 4 * sizeof(uint32_t)));
             CUDA_CHECK(cudaMalloc(&d_dec_exp_ptrs,     NUM_EXPERTS * sizeof(uint8_t*)));
             CUDA_CHECK(cudaMalloc(&d_gpu_cold_ids,     PF_STAGE_CAP * sizeof(int)));
             cap_buckets.clear();
@@ -4287,6 +4289,11 @@ struct Qwen4IQEngine {
             moe_part8_half = (!exact_path && B > 64 && use_stile_dn);
             bool use_hybrid_dec = (hybrid_offload && exact_path && B <= 8 && d_exp_hist == nullptr && use_hyb_gu && use_hyb_dn);
             bool use_fused_rg   = (exact_path && B <= 8 && d_exp_hist == nullptr && (use_stile_gu || use_stile_dn));
+            static const int dec_stage_split = []() {
+                const char* e = std::getenv("QWEN4_STAGE_SPLIT");
+                int v = e ? std::atoi(e) : 8;
+                return std::max(0, std::min(PF_STAGE_CAP, v));
+            }();
             if (use_hybrid_dec) {
                 size_t bsz_a = align256(lw.blob_bytes);
                 k_router_topk8_group_hybrid_iq<<<1, 256, 0, stream>>>(
@@ -4294,7 +4301,7 @@ struct Qwen4IQEngine {
                     d_topk_w, d_exp_off, d_act_exp, d_n_act, d_sorted_tok, d_sorted_slot,
                     d_step_exp_hits + l * NUM_EXPERTS, d_doorbell_seq, d_doorbell_exp_seq, d_doorbell,
                     lw.d_exp_ptrs, d_dec_exp_ptrs, d_gpu_cold_ids, d_pf_stage[0], bsz_a, PF_STAGE_CAP, uva_cold_min, gpu_cold_pct, cpu_hot_experts,
-                    d_adapt_flags, d_adapt_ctrl, d_adapt_progress, adapt_bucket_layers);
+                    d_adapt_flags, d_adapt_ctrl, d_adapt_progress, adapt_bucket_layers, dec_stage_split);
                 // Wave 12.5: 16 persistent blocks on stream_copy (saturates 25 GB/s PCIe with ZERO SM starvation of HOT MoE!)
                 CUDA_CHECK(cudaEventRecord(ev_stage_fork, stream));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_copy, ev_stage_fork, 0));
@@ -4309,21 +4316,27 @@ struct Qwen4IQEngine {
                     if (v != 1 && v != 2 && v != 8) v = 4;
                     return v;
                 }();
-                if (!skip_dma) {
+                auto launch_stage_chunk = [&](int chunk) {
+                    if (skip_dma) return;
+                    const uint32_t* cnt_ptr = d_doorbell_exp_seq + (chunk == 0 ? 2 : 3);
+                    const uint32_t s0 = (chunk == 0) ? 0u : (uint32_t)dec_stage_split;
                     if (dec_stage_unroll == 1) {
                         k_stage_uva_cold_iq<1><<<dec_stage_blocks, 256, 0, stream_copy>>>(
-                            lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                            lw.d_exp_ptrs, d_gpu_cold_ids, cnt_ptr, s0, d_pf_stage[0], lw.blob_bytes, bsz_a);
                     } else if (dec_stage_unroll == 2) {
                         k_stage_uva_cold_iq<2><<<dec_stage_blocks, 256, 0, stream_copy>>>(
-                            lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                            lw.d_exp_ptrs, d_gpu_cold_ids, cnt_ptr, s0, d_pf_stage[0], lw.blob_bytes, bsz_a);
                     } else if (dec_stage_unroll == 8) {
                         k_stage_uva_cold_iq<8><<<dec_stage_blocks, 256, 0, stream_copy>>>(
-                            lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                            lw.d_exp_ptrs, d_gpu_cold_ids, cnt_ptr, s0, d_pf_stage[0], lw.blob_bytes, bsz_a);
                     } else {
                         k_stage_uva_cold_iq<4><<<dec_stage_blocks, 256, 0, stream_copy>>>(
-                            lw.d_exp_ptrs, d_gpu_cold_ids, d_doorbell_exp_seq, d_pf_stage[0], lw.blob_bytes, bsz_a);
+                            lw.d_exp_ptrs, d_gpu_cold_ids, cnt_ptr, s0, d_pf_stage[0], lw.blob_bytes, bsz_a);
                     }
-                }
+                };
+                launch_stage_chunk(0);
+                CUDA_CHECK(cudaEventRecord(ev_stage_half, stream_copy));
+                launch_stage_chunk(1);
                 CUDA_CHECK(cudaEventRecord(ev_stage_join, stream_copy));
             } else if (use_fused_rg) {
                 k_router_topk8_group_b8_iq<<<1, 256, 0, stream>>>(
@@ -4406,33 +4419,40 @@ struct Qwen4IQEngine {
                     }
                     sec_mark_sub(stream);
                     if (use_hybrid_dec) {
-                        // 2. Join overlapped PCIe staging on stream_copy -> compute STAGED cold experts from pure HBM!
-                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_stage_join, 0));
+                        // 2. Two-chunk overlap: chunk0 compute starts as soon as chunk0 staging lands
+                        // while chunk1 stages on stream_copy; then chunk1 computes after join.
                         sec_mark_sub(stream);
                         if (!skip_stg) {
-                        const int* d_n_gc = reinterpret_cast<const int*>(d_doorbell_exp_seq + 2);
                         static const int stg_gu_mult = []() { const char* e = std::getenv("QWEN4_STG_GU_MULT"); return e ? std::max(1, std::atoi(e)) : 3; }();
                         static const int stg_dn_mult = []() { const char* e = std::getenv("QWEN4_STG_DN_MULT"); return e ? std::max(1, std::atoi(e)) : 10; }();
                         int stg_gu_grid = num_sms * stg_gu_mult;
                         int stg_dn_grid = num_sms * stg_dn_mult;
-                        if (use_stile_gu) {
-                            q4iq::launch_moe_gu_stile(lw.gu_type, stg_gu_grid, stream,
-                                d_dec_exp_ptrs, d_gpu_cold_ids, d_n_gc, d_exp_off, d_sorted_tok,
-                                d_q8_2048, d_moe_inter_q8, lw.up_off);
-                        } else {
-                            #define CALL_MOE_GU_PF2(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(PF_STAGE_CAP, 16), 256, 0, stream>>>(d_dec_exp_ptrs, d_gpu_cold_ids, d_n_gc, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
-                            DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_PF2);
-                            #undef CALL_MOE_GU_PF2
-                        }
-                        if (use_stile_dn) {
-                            q4iq::launch_moe_down_stile(lw.dn_type, stg_dn_grid, stream,
-                                d_dec_exp_ptrs, d_gpu_cold_ids, d_n_gc, d_exp_off, d_sorted_tok, d_sorted_slot,
-                                d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off);
-                        } else {
-                            #define CALL_MOE_DN_GRP2(GT) k_moe_down_grouped<GT><<<dim3(PF_STAGE_CAP, 256), 128, 0, stream>>>(d_dec_exp_ptrs, d_gpu_cold_ids, d_n_gc, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
-                            DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP2);
-                            #undef CALL_MOE_DN_GRP2
-                        }
+                        auto launch_staged = [&](int chunk) {
+                            const int* d_n_gc = reinterpret_cast<const int*>(d_doorbell_exp_seq + (chunk == 0 ? 2 : 3));
+                            const int* ids = d_gpu_cold_ids + (chunk == 0 ? 0 : dec_stage_split);
+                            if (use_stile_gu) {
+                                q4iq::launch_moe_gu_stile(lw.gu_type, stg_gu_grid, stream,
+                                    d_dec_exp_ptrs, ids, d_n_gc, d_exp_off, d_sorted_tok,
+                                    d_q8_2048, d_moe_inter_q8, lw.up_off);
+                            } else {
+                                #define CALL_MOE_GU_PF2(GT) k_moe_gu_silu_q8_pf<GT><<<dim3(PF_STAGE_CAP, 16), 256, 0, stream>>>(d_dec_exp_ptrs, ids, d_n_gc, d_exp_off, d_sorted_tok, d_q8_2048, d_moe_inter_q8, lw.gu_row_bytes, lw.up_off)
+                                DISPATCH_GGML_TYPE(lw.gu_type, CALL_MOE_GU_PF2);
+                                #undef CALL_MOE_GU_PF2
+                            }
+                            if (use_stile_dn) {
+                                q4iq::launch_moe_down_stile(lw.dn_type, stg_dn_grid, stream,
+                                    d_dec_exp_ptrs, ids, d_n_gc, d_exp_off, d_sorted_tok, d_sorted_slot,
+                                    d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_off);
+                            } else {
+                                #define CALL_MOE_DN_GRP2(GT) k_moe_down_grouped<GT><<<dim3(PF_STAGE_CAP, 256), 128, 0, stream>>>(d_dec_exp_ptrs, ids, d_n_gc, d_exp_off, d_sorted_tok, d_sorted_slot, d_topk_w, d_moe_inter_q8, d_moe_part8, lw.dn_row_bytes, lw.dn_off)
+                                DISPATCH_GGML_TYPE(lw.dn_type, CALL_MOE_DN_GRP2);
+                                #undef CALL_MOE_DN_GRP2
+                            }
+                        };
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_stage_half, 0));
+                        launch_staged(0);
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, ev_stage_join, 0));
+                        launch_staged(1);
                         }
                         sec_mark_sub(stream);
                         // 3. Wait for NUMA-interleaved CPU AVX2 cold experts and scatter cold rows into d_moe_part8!

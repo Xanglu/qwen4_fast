@@ -2856,7 +2856,8 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_hybrid_iq(
     int* __restrict__ adapt_flags = nullptr,
     const uint64_t* __restrict__ adapt_ctrl = nullptr,
     int* __restrict__ adapt_progress = nullptr,
-    int adapt_bucket_layers = 1
+    int adapt_bucket_layers = 1,
+    int stage_split = 32
 ) {
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     if (adapt_ctrl != nullptr) {
@@ -3124,7 +3125,13 @@ __global__ void __launch_bounds__(256) k_router_topk8_group_hybrid_iq(
             d_expected_seq[1] = 0u;
         }
         int ngc = s_gpu_cold_cnt;
-        d_expected_seq[2] = (uint32_t)((ngc < stage_cap) ? ngc : stage_cap);
+        int tot = (ngc < stage_cap) ? ngc : stage_cap;
+        int sp = stage_split;
+        if (sp < 0) sp = 0;
+        if (sp > stage_cap) sp = stage_cap;
+        int c0 = (tot < sp) ? tot : sp;
+        d_expected_seq[2] = (uint32_t)c0;
+        d_expected_seq[3] = (uint32_t)(tot - c0);
     }
 }
 
@@ -3132,20 +3139,21 @@ template<int UNROLL>
 __global__ void __launch_bounds__(256) k_stage_uva_cold_iq(
     const uint8_t* const* __restrict__ orig_exp_ptrs,
     const int* __restrict__ gpu_cold_ids,
-    const uint32_t* __restrict__ d_expected_seq, // [2] = n_gpu_cold
+    const uint32_t* __restrict__ cnt_ptr, // chunk count
+    uint32_t s_begin,
     uint8_t* __restrict__ stage_buf,
     size_t blob_bytes,
     size_t blob_stride
 ) {
-    uint32_t n_gc = d_expected_seq[2];
+    uint32_t n_gc = cnt_ptr[0];
     if (n_gc == 0u) return;
     const int n_u4   = (int)(blob_bytes >> 4);
     const int stride = (int)gridDim.x * 256;
     const int base_i = (int)blockIdx.x * 256 + (int)threadIdx.x;
     for (uint32_t s = 0u; s < n_gc; ++s) {
-        int e = gpu_cold_ids[s];
+        int e = gpu_cold_ids[s_begin + s];
         const uint4* __restrict__ src = reinterpret_cast<const uint4*>(orig_exp_ptrs[e]);
-        uint4* __restrict__ dst       = reinterpret_cast<uint4*>(stage_buf + (size_t)s * blob_stride);
+        uint4* __restrict__ dst       = reinterpret_cast<uint4*>(stage_buf + (size_t)(s_begin + s) * blob_stride);
         int i = base_i;
         for (; i + (UNROLL - 1) * stride < n_u4; i += UNROLL * stride) {
             uint4 v[UNROLL];

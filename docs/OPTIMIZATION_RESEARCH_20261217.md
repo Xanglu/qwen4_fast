@@ -1082,3 +1082,17 @@ wait-cpu backoff) passed:
 - Ledgers updated (`SUMMARY.md` Wave 12, `experiments.tsv` exp026), receipts committed.
 Next: continue ranked backlog with GPU available (parallel topk, two-chunk staging, cost split,
 SpecMD/ClassLRU eviction, dense GEMV tier0, etc.).
+
+
+## 16. Two-chunk decode staging pipeline implemented (fix68, 2026-12-17)
+
+- `k_router_topk8_group_hybrid_iq` takes `stage_split` (env `QWEN4_STAGE_SPLIT`, default 8,
+  clamped 0..PF_STAGE_CAP=32) and writes `d_expected_seq[2]=chunk0`, `[3]=chunk1` (4-uint
+  allocation); `k_stage_uva_cold_iq<UNROLL>` takes `(cnt_ptr, s_begin)`; engine adds
+  `ev_stage_half`, launches chunk0 then records half then launches chunk1/join on `stream_copy`.
+  Compute stream waits half -> staged GU/DN for chunk0 (offset 0) while chunk1 stages -> waits
+  join -> staged GU/DN for chunk1 (`d_gpu_cold_ids + S`, count ptr+3). Graph-safe, exact.
+- A/B suffix verify_sync split8 vs split32: 27.14/27.20 vs 27.60/27.75 ms (~1.5-2% step).
+- Validated: edge parity 6 lengths x16 0-diff, long parity 3072/3072 ALL_1TO1 True,
+  `fix68.log` (desktop-loaded PP 5381.8/5138.4/5370.2/5155.2; decode n8 215.9/252.1 @26K,
+  269.3/298.3 @55K). Committed with ledgers (`exp027`, SUMMARY Wave 13).

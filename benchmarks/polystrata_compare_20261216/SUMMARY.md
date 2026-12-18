@@ -656,3 +656,19 @@ Validation: edge parity 0-diff PASS (`parity_edge_fix67.log`), long parity 3072/
 `ALL_1TO1: True` (`parity_long_fix67.log`), exact fill/suffix IDs unchanged, `cuobjdump`
 STACK:0 on modified kernels. Receipts: `fix67.log`, `parity_edge_fix67.log`,
 `parity_long_fix67.log`, `parity_long_fix67_compare.log`; `experiments.tsv` exp026.
+
+
+## Wave 13: Two-chunk decode cold-expert staging pipeline (2026-12-17)
+
+- Router writes two GPU-staging chunk counts in `d_doorbell_exp_seq[2]`/`[3]` using
+  `QWEN4_STAGE_SPLIT` (default 8, clamped 0..PF_STAGE_CAP=32).
+- `k_stage_uva_cold_iq` templated on chunk count pointer + `s_begin`; `stream_copy` records
+  `ev_stage_half` after chunk 0 and `ev_stage_join` after chunk 1.
+- Main stream waits `ev_stage_half`, launches staged GU/DN for chunk 0 (pointer offset 0), waits
+  `ev_stage_join`, launches chunk 1 (`d_gpu_cold_ids + S`, count ptr +3); static topology is
+  CUDA-graph safe. A/B at 26K suffix: verify_sync 27.60/27.75 ms (split32) vs 27.14/27.20 ms
+  (split8) ~1.5-2% step gain.
+- Validation: edge parity 0-diff (`parity_edge_fix68.log`), long parity 3072/3072 `ALL_1TO1: True`
+  (`parity_long_fix68.log`), exact IDs unchanged. `fix68.log` decode n8 215.9/252.1 @26K and
+  269.3/298.3 @55K (desktop loaded; PP contention-limited 5382/5138/5370/5155). Receipts:
+  `fix68.log`, `parity_edge_fix68.log`, `parity_long_fix68.log`; `experiments.tsv` exp027.
