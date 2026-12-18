@@ -618,3 +618,22 @@ measurement reference only). llama.cpp extras: #34174 QSA KV mapped-file extensi
 page-cache for 256K+, CPU get_rows/layer), #33019 gate/up MMVQ split (format-dependent; test
 our IQ quants first), #35016/#35018 (in-graph CPU-share path slower than host lookup; stall
 fixed by yield -> caution for in-graph expert-cache host calls).
+
+
+## 10. T=16 DFlash implementation blocker (verified in source, 2026-12-17)
+
+Before enabling `QWEN4_DF_T16` on the 8 GB hybrid tier: `forward_target_body` sets
+`exact_path = (is_verify || B <= 64)`, and hybrid decode MoE is gated by
+`use_hybrid_dec = hybrid_offload && exact_path && B <= 8 && ...`. For `is_verify` with B=16,
+`use_hybrid_dec` is false, so the exact_path MoE branch runs ONLY hot VRAM experts and never
+stages/computes cold experts (no else-if fallback because `exact_path` is true) -> on our
+2864/10240-resident hybrid model B=16 verify would silently omit ~72% cold experts and corrupt
+results. Also `k_router_topk8_group_hybrid_iq` uses 8 warps and `s_ids[64]/s_tw[64]` (B<=8),
+`s_cold_*`/scatter launch 64 blocks assumes <=64 pairs, and `process_cold_job` has a B<=8
+x_q8 conversion branch. Therefore T=16 requires either:
+- extend hybrid decode MoE/router/CPU pool/scatter to B<=16 (warp handles 2 tokens or 512 threads,
+  s_ids[128]/s_tw[128], scatter grid >=128, CPU B>8 path verify), or
+- stage all cold experts for B=16 via a decoded path without CPU pool (still need router output
+  and hybrid offsets), or
+- keep T=16 off on hybrid_offload tier.
+Linear T=8 chained DFlash on hybrid is blocked by this; do not blindly set max_verify_T=16.
