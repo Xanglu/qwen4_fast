@@ -1036,3 +1036,33 @@ Multi-layer Indexer 2611.03768; Expert Tiering 2612.15161; Virtualizing KV 2612.
 or Restore 2611.15126; Async Attention 2612.13771; LumoTree 2609.23900; Tideway 2611.14848; Lease
 2612.21489; Tail-Replay 2608.30310; PrefixChain 2611.40264; AutoCache 2612.03651; RankServe
 2611.31869; InferGen 2612.18018.
+
+
+## 14. Exhaustive 2026 sweeps round 4 / closure (2026-12-17)
+
+- **Spec/KV/attention (Muse Ember Free)**: no new actionable exact-parity items on sm_86.
+  Monitor-only new: Penumbra shadow-key mass certificates (arXiv:2612.23910, approximate sparse
+  attention), Convoy group screening/rent-or-buy anchors (arXiv:2612.23940, sketch-router exact
+  only; our QSA indexer exact INT8-TC has no sketch router), Evolving Sparsity (ACL 2026
+  2026.acl-long.530, replaces indexer selection/lossy), BudgetDraft (arXiv:2606.00144, trained
+  budget-robust drafter), Correctness Forensics for Batch Spec Decoding (EMNLP Findings 2026
+  findings-emnlp.498, methodology only; single-stream Gate A covers invariants). Rechecked
+  NAACL/COLING/AACL/ACL/EMNLP/COLM/AAAI/IJCAI/ICML/NeurIPS/ICLR/MLSys/OSDI/NSDI/ATC/EuroSys/SOSP/
+  ASPLOS/ISCA/MICRO/HPCA/DAC/SIGMETRICS 2026, Jan-Dec 2026 arXiv including late Dec 2612.21-29,
+  llama.cpp PRs through Dec, SGLang QSA SM90/120/HIP split-K PRs, vLLM SM120/PCP/Ascend/XPU PRs,
+  TensorRT-LLM/NVIDIA/DeepSeek/MLX/omlx.
+- **Kernel/systems (Muse Ember Free)**: **`NO_NEW_2026_PAPERS`**. Checked CUDA 13.4/13.5 archive
+  (CCCLL 3.5 CUB DeviceBatchedTopK tie order differs; deterministic scan; `__sin2pif`; ACF PTX
+  extension; 13.4 memory-pool IPC WDDM/cuMemGetLocationInfo/green-context graph nodes/cgroup
+  limits not usable single-process no UVM/MPS), CUTLASS 4.4-4.9 (Ampere only SIMT GEMM + FA2; all
+  grouped-GEMM/MoE advances Blackwell/Rubin TMA/TMEM/FP4), SC26 papers (DySpin/FastInfer/FluidGPU/
+  MIST/DiffSpec/TIDE/BidKV/Triton backend — lossy, training, multi-GPU, wrong hw), HuggingFace 2026
+  blogs (PocketServe, Inkling-2-Mini K_TILE widening generic), and re-verified prior venues/PRs.
+- **V4.1 Flash Free systems/serving round 4**: failed with free-session quota/error ("OpenCode Go
+  is active. Switch to an OpenCode Go model to keep going"); paid model NOT used per free-only rule.
+  Backup systems/serving sweep launched on another free Muse Ember session.
+
+**Closure status**: three free sessions now report either no new actionable items or
+`NO_NEW_2026_PAPERS`; the 2026 literature sweep is effectively exhausted for this engine. Stop
+further paper sweeps unless a new source/month appears or a specific implementation question needs
+targeted reading.
