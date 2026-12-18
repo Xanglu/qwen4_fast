@@ -471,3 +471,71 @@ Updated recommendation from deep-dive: (a) measure `_adapt_ms` and stage-DMA wai
 LRU if <0.3 ms/step; (b) cheap Coda-style cross-layer KV staging on `stream_aux` for long prefill;
 (c) only then consider K=16 best-first tree (ZE/Twig) with Gate A; validate all with Gate A ->
 Gate B -> A/B logs in `benchmarks/`.
+
+
+## 8. Additional paper sweep (V4.1 Flash Free, 2026-12-17)
+
+More new papers found beyond §3/§7 (ranked for fit; research only, estimates marked):
+
+1. **ReTree — arXiv:2612.26034 (Dec 2026; github.com/Adamlong3/ReTree)** — training-free
+   greedy tree decoder: when target token is absent from a node's children, search sibling
+   candidates using target logits already computed in the same ancestor-masked verify pass;
+   recovery uses historical frequency gate (one-time calibration pass), current target
+   probability-ratio gate, stop-token guard, continues along that branch within tree budget;
+   request-local n-gram path prior changes sibling selection. Built/tested with DFlash + DDTree.
+   Paper temp=0 K=16 Qwen3-4B/8B: +9.3-10.5% decode speedup, +11.8-12.9% mean accepted length
+   vs DDTree (DFlash 4.68x / DDTree 4.81x over AR). Fit: tree verify graphs
+   `graph_t8_tree_a/b_{dense,sparse}`, `commit_tree` path in `engine_iq.cu` decode loop, tree
+   builder `k_dflash2_selector_tree`/`k_set_linear_tree_spec` in `kernels_dflash2.cuh`
+   (~L1017-1128); needs per-node target argmax/logits retained and recovered branch commit;
+   current `TreeSpecIQ` has 8 nodes and only 3 `branch_slot` GDN snapshots -> widening/recovery
+   may need extra snapshots. Est. +2-6% decode at our K=8 / avg_accept 3.4-5.4 (paper K=16
+   dense gain won't fully transfer); effort M, risk medium; parity exact if recovery selects
+   only target-greedy-matching branches, verify at temp=0; validate tree-only first, Gate A +
+   accept-length/tok/s A/B.
+2. **Ferry — arXiv:2612.14885 (Dec 2026)** — lossless batched MoE offloading: lookahead cache
+   (decayed history + next-step expert forecasts), online window-aware prefetcher adapting
+   prefetch depth to compute/transfer overlap, expert transport pipeline overlapping transfers
+   of losslessly compressed weights with GPU decompression; trained expert activation predictor
+   (ShareGPT), shared GPU frame pool. Claims 1.18-2.95x decode vs vLLM/llama.cpp/DeepSpeed/
+   MoE-Infinity/Diff-MoE, B=1..32, RTX 4090D/A40, Qwen3-30B-A3B/Mixtral/Switch-128, TTFT -34%.
+   Fit: `maybe_adapt_vram_cache`, `cap_buckets`/`slot_owner`, `h_exp_in_vram`/`h_ptrs_mirror`,
+   per-5-layer paced swap on `stream_adapt`; our cold experts in pinned host RAM + CPU pool.
+   Est. +2-6% decode if victim/prefetch selection + overlap reduce PCIe waits; transport
+   compression gains little on 2-4-bit IQ weights and adds decompressor; effort L, risk medium
+   (predictor training/cache coherence); parity exact placement-only/decompression must be
+   lossless; validate identical `d_exp_ptrs` sets, `_adapt_ms`/hit rate, Gate A.
+3. **TideCache — arXiv:2611.26619 (Nov 2026)** — serving system for hybrid LLMs with
+   heterogeneous KV/recurrent caches: transparent Cache Pool redistributes physical GPU pages
+   among cache components without changing fixed virtual addresses; Cache Streamer uses compute
+   windows of bounded-state layers to prefetch next global-attention layer's prefix into shared
+   GPU slots, overlapping layer-wise transfers with compute. Fit: 30 GDN + 10 QSA layers; our
+   `stage_kv_layer`/`ensure_kv_stage` currently stage on `stream`; `stream_aux` + events can
+   prefetch next QSA layer KV during GDN compute; also relevant to `prefix_cache.cuh`. Est.
+   +2-5% long-context prefill/decode when host KV staging on critical path; near 0 short ctx;
+   effort M, risk low-medium (event order, WDDM residency), parity placement-only exact.
+4. **Adapting Tree-Structured Speculative Decoding to DeepSeek-V4 — arXiv:2609.24698
+   (Sep 2026)** — tree speculation for compressed-attention hybrid models: branch-aware causal
+   verification, temporary branch-state isolation, accepted-path state refresh; DeepSeek-V4-Flash
+   budgets D=5-8, higher accepted length than linear in all settings (D=8 ~2.83-3.41 vs 2.39-2.84),
+   up to ~18.5% decode throughput; overhead grows with cross-branch state divergence. Confirms
+   our `TreeSpecIQ` isolation design (`parent/depth/anc/anc` masks, `gdn_anc`, `ple_anc`,
+   `branch_slot`), supports T=16+ tree scaling only if branch snapshots extended beyond 3 slots;
+   blueprint, not drop-in; est. +1-4% after ReTree; effort L; parity exact only with isolated
+   branch state + target verify.
+5. **Premix — arXiv:2612.17776 (Dec 2026) & HiState — arXiv:2610.41508 (Oct 2026)** — hybrid
+   prefix/state caching: Premix co-schedules KV cache and linear-attention recurrent-state
+   checkpoints on RadixGraph accounting for dependency/recovery cost; HiState hierarchically
+   retains hybrid prefix checkpoints to avoid evicting reusable prefixes/missing checkpoints in
+   agentic workloads. Fit `HybridPrefixCache`/`prefix_cache.cuh`, KV page cache, GPU mirror,
+   recurrent-state restore; upside multi-turn/prefix-reuse prefill, not cold decode; effort L,
+   risk medium (restored state must be bit-compatible); monitor unless prefix-reuse dominates.
+
+Monitor-only / not applicable: State/checkpoint compression lossy (WEAVE 2611.36893,
+StateTier 2612.07603, LeapQuant 2609.38166, Joint KV/Recurrent-State Quant 2611.38968);
+approximate sparse/verify (Glimpse 2611.39994, StrataFlux 2611.08363, SuffixReplay 2609.33477,
+Layer-first KV loading 2612.05370 — our layer staging already close); routing/cache changes
+altering outputs (CECAR 2611.20119, RIVET 2612.01990, Bevy 2611.04794, ValuSpec 2610.31338,
+AdaTree 2611.38572); new drafter architectures requiring training (LinearSpec 2612.02985,
+ReaDy 2610.20503, H-Spec 2609.24197, LongSpark 2609.37029, UBTree 2609.39972, DScale 2609.37532,
+Packed-SS 2610.33379).
