@@ -404,3 +404,70 @@ Ranked:
   impact + validation plan; include "monitor only" list.
 - Keep this doc updated with measured results and decisions; newest entries at bottom of §4
   backlog or new dated sections as work proceeds.
+
+
+## 7. Deep-dive verification of new papers (V4.1 Flash Free follow-up, 2026-12-17)
+
+Research-only audit (free session, no edits/GPU). Corrections and updated assessments:
+
+- **Important baseline correction**: board benchmark prompts saturate `avg_accept=8.0`, but a
+  real-workload eval (`benchmarks/exp1_eval_jmeans_fp8.txt`) had `avg_accept` 3.4-5.4; expert
+  cache in another doc benchmark was 3829/10240 (37.4%). Any T=16/tree speculation decision must
+  be balanced against real accept length and verify cost (~1.6-1.9x), not only board saturation.
+- **Zero-Entropy Speculation (arXiv:2612.25280)** — downgraded/mostly already present:
+  verified exact sampler is exponential-race/Gumbel-max with fixed uniforms `z_t = argmax_i
+  log(u_{t,i}/p_i)`; ZE certificate is `x_t = z_t for all t`; tree is best-first K=16 incl. anchor
+  with draft scores `Phi_beta(q;u)` (beta=0.25). Reported 179.6 tok/s ZE vs 165.6 Verify-16 Tree
+  vs 154.3 DFlash-2 on H100, 3229 prompts. **At temp=0 greedy, conditioning on u is vacuous**
+  (`Phi_beta` collapses to `q_i^beta` ranking); ZE's real 8.5% edge over same-budget tree is a
+  temp>0 effect. We already have best-first lattice tree, suffix grafting, `depth_decay`
+  (~`tree_temp`/decay). Actionable residue only: K=16 best-first tree (needs 16-node
+  `TreeSpecIQ`, 16-node GDN snapshot slots, T16 tree graphs; `graph_t16_*` exists only linear)
+  and sweeping beta-like decay. Est. -5% to +12%, unproven; effort L, parity exact. No public
+  code observed in abstract/HTML.
+- **In-graph GPU expert LRU (llama.cpp issue #29949 / commit `c81901a57`; MethodOff
+  arXiv:2612.21735)** — verified real but modest for us. llama patch keeps persistent i32 state
+  `owner[n_expert]`, `slot_of[n_slot]`, `last_use`, `tick`; `k_lru_decide` single-thread
+  deterministic, dedupes duplicate ids, requires `n_tokens*n_used <= n_slot`; `k_lru_fill`
+  copies uint4 directly from pinned host memory in-kernel over PCIe; per pooled layer; graph
+  edges order decide -> fill -> readers. Author reports 26.2 GB/s on 3090 (PCIe4 x16),
+  47.6 -> ~50 t/s; issue still open, branch `lru-upstream-v3`; some Windows 2x3090 users fail
+  to activate pools. MethodOff headline depends on approximate treecode attention (BIRCH;
+  PPL 12.463 vs 12.491) -> not parity-safe; portable piece is UVA zero-copy + zero-sync GPU LRU
+  (2.09-2.44x vs batched H2D in-graph microbench on RTX 5090; 85-90% hit). Our current swap path
+  syncs host (L3266-3268) then re-uploads `h_exp_in_vram` + 80 KiB ptr mirror; in-graph decide
+  could write `lw.d_exp_ptrs[l][e]` directly (same-size slots per layer). **Showstopper**: our
+  expert slab is global across 40 layers, fills for layer 39 can overwrite slots needed by
+  earlier layers unless fills precede all readers or bucket doorbell pacing is kept. Est.
+  0.3-1.5% unless profile `_adapt_ms` proves >0.5 ms/step; effort M, risk medium (WAR hazards
+  across streams), placement-only parity safe. Measure `_adapt_ms` first.
+- **Twig (arXiv:2608.01651) / SpecLA (arXiv:2607.16673)** — verified Twig closed form Eq. (7):
+  `B0 = D_P(QS_pre)`, `R = D_beta(V - D_P(KS_pre))`, `U = sum_{m=0..d} (-G)^m R`
+  (ancestor-masked finite-Neumann expansion; nilpotent -> mathematically exact), value-tiled TC
+  kernel, factorized token-scale state `S_new = P_a S_pre + (D_a K_a)^T U_a`, commits folded
+  into one launch; claims 3.4-7.7x linear-layer tree verify, 82-99x less transient state, 2.03x
+  vs tree baseline, SGLang CUDA-graph integration. SpecLA uses serial/tree-masked kernels + state
+  recovery + delayed update; confidence-pruned/target-aligned **trained** drafter not actionable.
+  Our GDN verify walks DFS nodes with 3 `branch_slot` snapshots (`gdn_anc`), tree depth serial
+  today; Twig replaces with one masked pass. Memory savings irrelevant at 8 nodes/3 slots; with
+  MoE dominating step on 8 GB, est. +1-4% end-to-end at T=8, more at T=16+. Parity: exact math
+  but different FP association -> must run Gate A; effort L, risk medium.
+- **Coda (arXiv:2612.22688)** — gain is multi-request concurrency, not us: 1.30-2.79x over vLLM
+  by sustaining 1.25-5.13x concurrent requests; "at low concurrency performs similarly to vLLM";
+  relies on Vegas approximation and only migrates ~3.5% of pages assuming evicted pages remain
+  unimportant (approximate). **Transferable cheap trick**: `stage_kv_layer` currently stages host
+  KV per layer on compute `stream`; issue layer `qi+1` staging on `stream_aux` while layer `qi`
+  computes (spans already 256B-aligned contiguous ranges). Est. +2-5% long-context prefill,
+  effort S, parity exact.
+- **Ocyroe (arXiv:2612.26162)** low: split tree attention into unmasked prefix + masked suffix
+  merged by LSE; claims <=4.19x lossless vs AR (Qwen3-4B/8B/14B). At 8 nodes mask 16-bit/8 queries
+  negligible; revisit only with T=16-32.
+- **OSDI'26 (arXiv:2606.10493)** monitor only: AVX-512 FP8 GEMV is E4M3->BF16 `vdpbf16ps` +
+  post-scale, format-mismatched with our integer IQ codebooks (`cpu_moe_iq.hpp` already does
+  int dot + float FMA with AVX-512 VNNI bit-exact); 815 GB/s is dual-socket; dual-batch
+  attention/MoE overlap we already do (`cpu_pool.host_job_submit/wait`).
+
+Updated recommendation from deep-dive: (a) measure `_adapt_ms` and stage-DMA wait; skip in-graph
+LRU if <0.3 ms/step; (b) cheap Coda-style cross-layer KV staging on `stream_aux` for long prefill;
+(c) only then consider K=16 best-first tree (ZE/Twig) with Gate A; validate all with Gate A ->
+Gate B -> A/B logs in `benchmarks/`.
