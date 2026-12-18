@@ -2674,7 +2674,12 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     int kv_vram_cap = 0,
     int kv_prefix_i8 = 0,
     int8_t* __restrict__ k_cache_perm = nullptr,
-    const float* __restrict__ rope_tbl = nullptr
+    const float* __restrict__ rope_tbl = nullptr,
+    uint8_t* __restrict__ k_hi4_vram = nullptr,
+    uint8_t* __restrict__ v_hi4_vram = nullptr,
+    half* __restrict__ k_hi4_sc_vram = nullptr,
+    half* __restrict__ v_hi4_sc_vram = nullptr,
+    int kv_hi4_cap = 0
 ) {
     int b = blockIdx.x;
     int y = blockIdx.y; // 0..15=Q, 16..17=K, 18..19=V, 20..23=idx_q, 24=idx_k_grp4
@@ -2689,33 +2694,47 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
     half* ks = (kv_mode != 0) ? (kv_hi ? k_scales_hi : k_scales) : nullptr;
     half* vs = (kv_mode != 0) ? (kv_hi ? v_scales_hi : v_scales) : nullptr;
 
-    if (y < 16) {
-        float qv;
-        __nv_bfloat16 gate_b;
-        if constexpr (Q_HALF) {
-            const half* qp = reinterpret_cast<const half*>(q_raw) + ((size_t)b * 16 + y) * 512;
-            qv = __bfloat162float(__float2bfloat16(__half2float(qp[d])));
-            gate_b = __float2bfloat16(__half2float(qp[256 + d]));
-        } else {
-            const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + y) * 512;
-            qv = __bfloat162float(qp[d]);
-            gate_b = qp[256 + d];
+    if (y < 4) {
+        const int h0 = y * 4;
+        float qv[4], sq_v[4], xv[4];
+        __nv_bfloat16 gate_b[4];
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int yh = h0 + h;
+            if constexpr (Q_HALF) {
+                const half* qp = reinterpret_cast<const half*>(q_raw) + ((size_t)b * 16 + yh) * 512;
+                qv[h] = __bfloat162float(__float2bfloat16(__half2float(qp[d])));
+                gate_b[h] = __float2bfloat16(__half2float(qp[256 + d]));
+            } else {
+                const __nv_bfloat16* qp = q_raw + ((size_t)b * 16 + yh) * 512;
+                qv[h] = __bfloat162float(qp[d]);
+                gate_b[h] = qp[256 + d];
+            }
+            gate_out[((size_t)b * 16 + yh) * 256 + d] = gate_b[h];
+            sq_v[h] = warp_reduce_sum(qv[h] * qv[h]);
         }
-        gate_out[((size_t)b * 16 + y) * 256 + d] = gate_b;
-
-        float sq = warp_reduce_sum(qv * qv);
-        __shared__ float sm[8];
-        if ((d & 31) == 0) sm[d >> 5] = sq;
+        __shared__ float sm[4][8];
+        if ((d & 31) == 0) {
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) sm[h][d >> 5] = sq_v[h];
+        }
         __syncthreads();
         if (d < 8) {
-            float v = sm[d];
-            v += __shfl_xor_sync(0xFFu, v, 4); v += __shfl_xor_sync(0xFFu, v, 2); v += __shfl_xor_sync(0xFFu, v, 1);
-            if (d == 0) sm[0] = rsqrtf(v * (1.0f / 256.0f) + RMS_NORM_EPS);
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                float v = sm[h][d];
+                v += __shfl_xor_sync(0xFFu, v, 4); v += __shfl_xor_sync(0xFFu, v, 2); v += __shfl_xor_sync(0xFFu, v, 1);
+                if (d == 0) sm[h][0] = rsqrtf(v * (1.0f / 256.0f) + RMS_NORM_EPS);
+            }
         }
         __syncthreads();
-        float x = __bfloat162float(__float2bfloat16(qv * sm[0] * q_norm_w[d]));
-        __shared__ float s_buf[256];
-        s_buf[d] = x;
+        __shared__ float s_buf[4][256];
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float x = __bfloat162float(__float2bfloat16(qv[h] * sm[h][0] * q_norm_w[d]));
+            s_buf[h][d] = x;
+            xv[h] = x;
+        }
         __syncthreads();
         if (d < ATTN_ROPE_DIM) {
             int pair = d & 31;
@@ -2726,11 +2745,19 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             } else {
                 rope_sincos_f64((double)pos * c_rope_inv_freq_64[pair], sn, cs);
             }
-            x = (d < 32) ? (s_buf[d] * cs - s_buf[d + 32] * sn) : (s_buf[d] * cs + s_buf[d - 32] * sn);
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                xv[h] = (d < 32) ? (s_buf[h][d] * cs - s_buf[h][d + 32] * sn)
+                                 : (s_buf[h][d] * cs + s_buf[h][d - 32] * sn);
+            }
         }
-        q_out[((size_t)b * 16 + y) * 256 + d] = __float2bfloat16(x);
-    } else if (y < 18) {
-        int kh = y - 16;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int yh = h0 + h;
+            q_out[((size_t)b * 16 + yh) * 256 + d] = __float2bfloat16(xv[h]);
+        }
+    } else if (y < 6) {
+        int kh = y - 4;
         float kv = __bfloat162float(k_raw[((size_t)b * 2 + kh) * 256 + d]);
         float sq = warp_reduce_sum(kv * kv);
         __shared__ float sm[8];
@@ -2790,11 +2817,23 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
                 reinterpret_cast<uint8_t*>(kc)[base_k * 128 + (d >> 1)] = packed;
+                if (k_hi4_vram != nullptr) {
+                    int hidx = store_pos - kv_vram_cap;
+                    if (hidx >= 0 && hidx < kv_hi4_cap)
+                        k_hi4_vram[((size_t)hidx * 2 + kh) * 128 + (d >> 1)] = packed;
+                }
             }
-            if ((d & 31) == 0) ks[base_k * 8 + (d >> 5)] = __float2half(sc);
+            if ((d & 31) == 0) {
+                ks[base_k * 8 + (d >> 5)] = __float2half(sc);
+                if (k_hi4_sc_vram != nullptr) {
+                    int hidx = store_pos - kv_vram_cap;
+                    if (hidx >= 0 && hidx < kv_hi4_cap)
+                        k_hi4_sc_vram[((size_t)hidx * 2 + kh) * 8 + (d >> 5)] = __float2half(sc);
+                }
+            }
         }
-    } else if (y < 20) {
-        int vh = y - 18;
+    } else if (y < 8) {
+        int vh = y - 6;
         float x = __bfloat162float(v_raw[((size_t)b * 2 + vh) * 256 + d]);
         size_t base_v = (size_t)store_pos * 2 + vh;
         if (kv_mode == 0) {
@@ -2822,12 +2861,24 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             if ((d & 1) == 0) {
                 uint8_t packed = (uint8_t)((q + 8) & 0xF) | (uint8_t)(((q_hi + 8) & 0xF) << 4);
                 reinterpret_cast<uint8_t*>(vc)[base_v * 128 + (d >> 1)] = packed;
+                if (v_hi4_vram != nullptr) {
+                    int hidx = store_pos - kv_vram_cap;
+                    if (hidx >= 0 && hidx < kv_hi4_cap)
+                        v_hi4_vram[((size_t)hidx * 2 + vh) * 128 + (d >> 1)] = packed;
+                }
             }
-            if ((d & 31) == 0) vs[base_v * 8 + (d >> 5)] = __float2half(sc);
+            if ((d & 31) == 0) {
+                vs[base_v * 8 + (d >> 5)] = __float2half(sc);
+                if (v_hi4_sc_vram != nullptr) {
+                    int hidx = store_pos - kv_vram_cap;
+                    if (hidx >= 0 && hidx < kv_hi4_cap)
+                        v_hi4_sc_vram[((size_t)hidx * 2 + vh) * 8 + (d >> 5)] = __float2half(sc);
+                }
+            }
         }
-    } else if (y < 24) {
-        // idx_q head ih = y - 20 (all 256 threads hit __syncthreads cleanly!)
-        int ih = y - 20;
+    } else if (y < 12) {
+        // idx_q head ih = y - 8 (all 256 threads hit __syncthreads cleanly!)
+        int ih = y - 8;
         __shared__ float sm[4];
         __shared__ float s_buf[128];
         float v = (d < 128) ? __bfloat162float(idx_qk[(size_t)b * 640 + ih * 128 + d]) : 0.0f;
@@ -2864,7 +2915,7 @@ __global__ void __launch_bounds__(256) k_qsa_qkv_rope_store_kv_iq(
             idx_q_s8_out[((size_t)b * 4 + ih) * 128 + d] = (int8_t)q;
             if (d == 0) idx_q_sc_out[(size_t)b * 4 + ih] = sc;
         }
-    } else if (y == 24) {
+    } else if (y == 12) {
         // Exact Qwen4 Group-4 K_idx compression (mean of 4 tokens -> BF16 -> RMSNorm -> RoPE(pos0) -> INT8!)
         if (d < 128) {
             __nv_bfloat16 k_cur = idx_qk[(size_t)b * 640 + 512 + d];

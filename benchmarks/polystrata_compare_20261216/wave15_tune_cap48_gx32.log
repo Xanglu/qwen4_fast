@@ -1,0 +1,31 @@
+[qwen4_fast_iq] INT4 KV host offload: 1.41 GiB pinned RAM, 16384-token INT8 VRAM prefix (170.0 MiB)
+HybridPrefixCache initialized: 8 slots x 73.0 MiB = 583.7 MiB pinned RAM
+HybridPrefixCache GPU mirror: 73.0 MiB VRAM (latest-slot D2D restore)
+[qwen4_fast_iq] PLE table preloaded into OS RAM cache: 20.27 GiB in 7.47s (wall 7.48s)
+[qwen4_fast_iq] QSA prefill INT4 spill VRAM cache: 40960 tokens x 10 layers (225.0 MiB VRAM)
+[qwen4_fast_iq] KV page cache: 4096 4-token pages/layer x10 (90.0 MiB int4)
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.31 / 8.00 GiB
+GPU: NVIDIA GeForce RTX 3070 (sm_86, 46 SMs, 8.00 GiB VRAM)
+  embed_tokens (0.95 GiB) -> zero-copy UVA mmap pinned RAM (0 commit, saves VRAM!)
+Loaded dense weights (0.20 GiB raw + 1.56 GiB s8tc_packed + compact DF2-Q4 LM) in 1.02s
+Loaded DFlash2 drafter (159.0 MiB VRAM + 0-VRAM UVA codebooks)
+PLE Q8_0 table (20.27 GiB on disk) via Windows unpinned mmap: staging 17.0 MiB/batch, 0.00 GiB pinned RAM (0.01s)
+Experts resident: 2336/10240 (22.8% VRAM = 2.14 GiB, Hybrid-CPU+DMA RAM = 9.39 GiB, profile=round-robin, AVX2+AdaptCache) loaded in 7.55s
+Wave 9 Hybrid Offload ON: 8 CPU threads (AVX2+FMA exact-INT8) + 2336-slot Adaptive VRAM Cache + 2x32 DMA Prefill Staging
+Ready! max_seq=262144 (INT4 KV, QSA-Top2048 INT8-TC) | VRAM used: 7.25 / 8.00 GiB (0.75 GiB free)
+CUDA Graphs captured (T=1..8 dense+sparse, pf_chunk=8192, commit[1..8], DFlash2+Verify mega, df_vocab=160000, Lattice-DDTree ON)!
+=== PROMPT_IDX 0 (26000 tokens) ===
+[HYBRID] 8 tokens | 312.9 tok/s | avg_accept=8.000 | prefill=6528.4 tok/s (ttft=3.983s) | first 16 ids: 271 727 1817 36040 74830 11 3136 20759
+ALL_DFLASH2_IDS:271,727,1817,36040,74830,11,3136,20759
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.31 / 8.00 GiB
+=== PROMPT_IDX 1 (28048 tokens) ===
+[HYBRID] 8 tokens | 320.5 tok/s | avg_accept=8.000 | prefill=4424.6 tok/s (ttft=0.463s) | first 16 ids: 427 303 7189 25 198 285 2702 1373
+ALL_DFLASH2_IDS:427,303,7189,25,198,285,2702,1373
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.31 / 8.00 GiB
+=== PROMPT_IDX 2 (55000 tokens) ===
+[HYBRID] 8 tokens | 303.4 tok/s | avg_accept=8.000 | prefill=6297.4 tok/s (ttft=4.605s) | first 16 ids: 1817 36040 74830 11 3136 20759 28 17
+ALL_DFLASH2_IDS:1817,36040,74830,11,3136,20759,28,17
+[qwen4_fast_iq] Decode scratch active: VRAM free 1.31 / 8.00 GiB
+=== PROMPT_IDX 3 (57048 tokens) ===
+[HYBRID] 8 tokens | 328.9 tok/s | avg_accept=8.000 | prefill=4372.7 tok/s (ttft=0.468s) | first 16 ids: 427 303 7189 25 198 285 2702 1373
+ALL_DFLASH2_IDS:427,303,7189,25,198,285,2702,1373

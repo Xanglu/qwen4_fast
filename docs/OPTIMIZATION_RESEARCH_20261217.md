@@ -1120,3 +1120,54 @@ SpecMD/ClassLRU eviction, dense GEMV tier0, etc.).
   PP 5566.7/5310.3/5544.0/5325.7 (desktop loaded). Gate A edge+long parity PASS, IDs exact.
 - Rejected experiments this session: dense GEMV #pragma unroll 2 (no gain), parallel topk
   (extra launches offset savings at 6.5K-13.7K groups; exact IDs but neutral/mixed -> reverted).
+
+
+## 18. Windows RTX 3070 GDDR6 prefill 6.5k + decode 300 pass (2026-12-18)
+
+Validated uncommitted batch on native Windows, RTX 3070 8 GB GDDR6 (`rtx3070-win-opt`):
+
+- HC-up L2 streaming loads/stores in `k_hc_up_mix_q8_fused`; fused GDN conv1d+SiLU into
+  `k_pf_gdn_wy_prep_iq` (raw FP16 qkvz, sequential register conv taps for v, exact BF16 rounding;
+  new `k_pf_gdn_conv_commit_state_iq`; removed halo+separate conv launches and `d_wy_halo` scratch).
+- QSA prefill: unified INT8-prefix/INT4-spill mixed kernel reads the prefill-only VRAM spill mirror
+  (`PF_HI4_CAP=40960`) with corrected hi4 row indexing; 4-head/CTA `k_qsa_qkv_rope_store_kv_iq`
+  (13 CTAs/token); fused q_gate+attn_o finalization in i8_perm/mixed kernels (skips splitkv stage2
+  launch); GDN WY state packed `s_Kp[32][136]` fragment layout.
+- Progressive per-layer prefill expert adaptation on the last prefill chunk: pinned mapped
+  per-layer prompt-hit mirror (removed sync D2H), per-layer hot/cold slot swaps with default cap 48
+  (`pf_prog_per_layer`), `k_prog_stage_copy_ops` D2D copy from prefill staging (`dim3(32, n)`,
+  REG 32 / STACK:0), `ev_prog_adapt[l]` handoff so `stream_copy` prefetch does not overwrite stage
+  buffers before copy completion; device tables synced once at prefill end; safe fallback to old
+  post-prefill adapt when not staged. `QWEN4_BALANCED_CHUNK` and `QWEN4_PREFIX_CKPT_END` now default on.
+- Progressive sweep receipts (`wave15_tune_cap24_gx32.log`, `wave15_tune_cap32_gx32.log`,
+  `wave15_tune_cap40_gx32.log`, `wave15_tune_cap48_gx32.log`, `wave15_tune_cap48_gx32_rep2.log`):
+  cap24 fill26K 6523.5 but first-turn decode 264.8 tok/s; cap32 line1 292.1; cap40 fill 6472.0
+  and decode 310.4/301.3; cap48 gx32 fill 6528.4 and decode 312.9/303.4; repeats 6475-6515 fill
+  and 308-313/302-303 decode. Defaults chosen: cap48, copy grid x=32.
+- Final clean default pair (`wave15_pair.log`, no env overrides, pf-chunk 8192): fill 26K
+  **6513.3 tok/s** (ttft 3.992 s), suffix 2048 fresh 4404.5 tok/s (0.465 s); fill 55K
+  **6275.9 tok/s** (4.621 s), suffix 4370.7 tok/s (0.469 s). Decode n8 **311.2 / 323.2 tok/s**
+  @26K fill/suffix and **308.0 / 330.4 tok/s** @55K. Confirm (`wave15_pair_confirm.log`):
+  fill 6479.6/6243.3, decode 309.2/323.0/302.5/327.7. Exact IDs all lines: fill
+  `271 727 1817 36040 74830 11 3136 20759`, suffix `427 303 7189 25 198 285 2702 1373`,
+  55K prefix `1817 36040 74830 11 3136 20759 28 17`.
+- Gate A modes parity on canonical prompts (`wave15_nospec.log`, `wave15_dflash2.log`,
+  `wave15_hybrid.log`): nospec == dflash2 == hybrid 0-diff exact IDs. Edge parity 6 lengths
+  (65,67,100,156,333,16501) x16 (`wave15_parity_edge.log`): 0-diff PASS. Long parity vs PolyStrata
+  (`wave15_parity_long.log`, compare `wave15_parity_long_compare.log`): 3,072/3,072 tokens identical,
+  `ALL_1TO1: True`; long n1024 decode **444.2 / 444.0 / 434.4 tok/s**, prefill 6326.3 / 6021.4 /
+  5821.1 tok/s (ttft 4.434 / 4.816 / 7.730 s) at 28048 / 57048 / 102048 tokens.
+- Resource check (`wave15_cuobjdump_key.txt`): all new/modified kernels STACK:0 --
+  `k_prog_stage_copy_ops` 32r/0B, `k_pf_gdn_wy_prep_iq` 130r/33024B,
+  `k_pf_gdn_conv_commit_state_iq` 16r/0B, `k_pf_gdn_wy_state_and_out_iq` 80r/31744B,
+  `k_qsa_gqa8_prefill_mixed_perm` 56r/11360B, `k_qsa_gqa8_prefill_i8_perm` 56r/11552B,
+  `k_qsa_qkv_rope_store_kv_iq` 35-37r/6336B, `k_hc_up_mix_q8_fused` 58-75r/13824B,
+  `k_hc_down_silu_q8_inj_sk8` 34r/0B, `k_qsa_topk_512grp_iq` 39r/29900B. Unchanged pre-existing
+  MoE s8tc stile template instances retain their baseline 8-32B epilogue stack.
+- Rejected/reverted this pass: shared-expert dual N=1024 gate/up GEMM (non-bit-identical outputs,
+  921,347/1,048,576 differ at M=2048 maxdiff 0.4375; Gate B violation); QSA sP width/carveout
+  attempt (no gain); KV_POOL_SETS=0 keep-scratch (fill 6536 but suffix decode 221 tok/s); combined
+  slab+phase-union allocation (cudaFree worsened 7->20 ms); per-op cudaMemcpyAsync D2D progressive
+  adapt (slower than SM copy kernel); parallel QSA topk (61->78 ms); router topk sorted rewrite
+  (neutral, restored HEAD kernel). Full BF16 KLD/accuracy eval unavailable locally; Gate B guarded
+  by Gate A + known IDs + PolyStrata long parity.

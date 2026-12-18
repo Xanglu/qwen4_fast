@@ -687,3 +687,21 @@ STACK:0 on modified kernels. Receipts: `fix67.log`, `parity_edge_fix67.log`,
 - Validation: edge parity 0-diff (`parity_edge_fix72.log`), long parity 3072/3072 `ALL_1TO1: True`
   (`parity_long_fix72.log`), exact IDs unchanged. Receipts: `fix72.log`, `parity_edge_fix72.log`,
   `parity_long_fix72.log`; `experiments.tsv` exp028.
+
+
+## Wave 15: Native Windows RTX 3070 GDDR6 prefill 6.5k + decode 300 (2026-12-18)
+
+- Fused GDN conv1d+SiLU into `k_pf_gdn_wy_prep_iq` + `k_pf_gdn_conv_commit_state_iq`; HC-up L2
+  streaming; QSA prefill hi4 VRAM mirror + 4-head/CTA QKV/store + fused q_gate/attn_o finalize;
+  progressive per-layer prefill expert adaptation (cap 48, `k_prog_stage_copy_ops` grid x=32);
+  balanced chunk + end-checkpoint defaults on.
+- Final default pair (`wave15_pair.log`): fill 26K **6,513.3 tok/s** (3.992 s), fill 55K
+  **6,275.9 tok/s** (4.621 s); decode n8 **311.2 / 323.2 tok/s** @26K fill/suffix and
+  **308.0 / 330.4 tok/s** @55K. Confirm (`wave15_pair_confirm.log`): fill 6,479.6/6,243.3,
+  decode 309.2/323.0/302.5/327.7.
+- Validation: Gate A edge parity 0-diff PASS (`wave15_parity_edge.log`), modes nospec == dflash2
+  == hybrid 0-diff (`wave15_nospec.log`, `wave15_dflash2.log`, `wave15_hybrid.log`), long parity
+  3,072/3,072 `ALL_1TO1: True` (`wave15_parity_long.log`, `wave15_parity_long_compare.log`) with
+  long n1024 decode 444.2/444.0/434.4 tok/s. New/modified kernels STACK:0
+  (`wave15_cuobjdump_key.txt`). Receipts and tuning logs in `benchmarks/polystrata_compare_20261216/`;
+  `experiments.tsv` exp029.
