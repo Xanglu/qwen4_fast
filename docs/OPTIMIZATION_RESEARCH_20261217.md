@@ -794,3 +794,119 @@ TripleKV 2611.25112 (SSD prefetch), MFlashKV 2612.09588 (trained), SparseHBF 261
 2610.01439/RebaseKV 2611.35764/SpecSched 2612.19820/JS2 2611.38629 (batching/multi-agent/trained),
 JustFit 2609.17475 (MLX), TileKV 2612.12029 (Intel AMX), BitExact 2612.14014 (slower), KVCC
 2612.16243 (compiler, no kernel gain).
+
+
+## 12. Exhaustive 2026 sweeps round 2 (three free sessions, 2026-12-17)
+
+New vs §3/§7-§11 only:
+
+### 12.1 Kernel / systems (Muse Ember Free)
+1. **llama.cpp PR #33682 (merged 2026-12-04) + PR #34075 (2026-12-08)** — sparse flash-attention
+   decode (QSA `n_kv_max` hint) previously fell back to dense vec kernel reading every KV cell
+   for q8_0/q4_0 caches; add row converter so only listed rows dequantized before sparse MMA.
+   Measured RTX 3090 sm_86 Qwen4-35B-A3B q4_0 tg256 @131K 50.7->96.1 t/s, @32K 94.2->113.2 t/s;
+   KLD identical to master. Fit: audit every QSA decode path in engine_iq.cu/kernels for dense
+   full-KV fallback vs top-2048 selected pages/page cache; convert-at-read for listed rows only.
+   Impact 0% if paths already sparse, up to ~2x attention at >=64K if fallback exists (attention
+   ~6 ms/step). Effort S audit/M new path; values identical but sparse-vs-vec reduction order
+   can differ FP -> Gate A per path. Validate per-mode Gate A 32K/128K + attention profile.
+2. **CompileIQ / `--apply-controls` per-kernel tuning (CUDA 13.3, blog 2026-05-26)** — CTK 13.3
+   Advanced Controls Interface: evolutionary search emits .acf passed to nvcc/ptxas per kernel;
+   NVIDIA cautions ACFs rarely generalise, expect 2-3% on optimized kernels (15% marketing).
+   Fit: hot TUs `kernels_moe.cu` separable; header-inlined kernels would need TU split/ptxas pass;
+   requires 13.3 toolchain (we have 13.2). Est. 1-4% if anything; effort M; compiler controls can
+   change FP contraction -> per-kernel Gate A + cuobjdump STACK:0 mandatory.
+3. **Breakable CUDA Graphs for prefill — SGLang blog (2026-08-17)** — capture graph-safe regions
+   as segments, run incompatible/host-dependent ops eagerly between; padding/reuse across shapes;
+   claims 1.70x prefill vs eager (Python/Triton launch overhead). Fit: our graphs cover decode
+   only; prefill chunks launch eagerly with host-dependent staging/adapt/KV ops as break points.
+   Est. 1-3% prefill (C++ launches amortize better); effort L; exact if segment order unchanged.
+4. **Mosaic ATC'26 (arXiv:2605.07719, 2026-05-08)** — CPU-GPU budget/granularity selection doesn't
+   apply to model-native sparse attention, but CPU-GPU splitting does: split selected KV work
+   across devices, compute partial (m,l,O) over host-resident INT4 QSA pages on AVX-512 CPU pool
+   in parallel with GPU attention over staged pages, merge by LSE rescaling. Est. +2-6% decode
+   >=32K where host staging critical; ~0 short ctx; effort L; CPU pool saturated by MoE experts,
+   partial-softmax reorders FP -> Gate A risky. Measure host-staging wait share at 55K/128K first.
+5. **CUDA 13.3 `cudaStreamBeginRecaptureToGraph` (release 2026-07-29)** — recapture stream
+   directly into existing source graph, updating node params in place (topology must match);
+   refresh graph params on shape changes without destroy+instantiate cycles. Fit: our many
+   per-length/per-accept graphs; startup/setup only, ~0% steady; effort S/M (CTK 13.3); exact.
+Monitor: ISCA'26 OASIS/Omni-LUT/EVA (LUT/VQ accelerators, EVA family=T-MAC), ATC'26 TensorBridge
+(FP4->FP8 no FP8 TC on sm_86), HPCA'26 LiLo (Intel IAA), EuroSys'26 eLLM partial-KV recompute,
+NSDI'26 Libra/FastServe/JITServe, SOSP'26 Janus/LLM-42 multi-request, ONNX Runtime #34417
+AVX-512 MatMulNBits W4A16, llama.cpp #31855 pool_1d, #34787 BF16 GDN fusions (unused paths),
+#35003 PRQ formats, ICLR'26 MicroMix (Blackwell MXFP), MLCEngine MegaVerify (tooling), CUDA Tile
+C++ 13.3 (rewrite risk).
+
+### 12.2 Spec / KV / attention (Muse Ember Free)
+1. **Predictive-prefetch signals — DittoCache ATC'26 (doi:10.1145/3828523.3857042; LiteCache
+   ancestor arXiv:2511.14510) + EarlySelectKV EMNLP'26 (2026.emnlp-main.229)**: DittoCache reuses
+   head's previous Top-K set when cosine(query_t, query_cached)>tau (approximate, rejected); exact
+   residue is using per-head cosine signal (adjacent-query Top-512 overlap avg 73% on
+   DeepSeek-V4-Flash CSA layers) as confidence gate for predictive page prefetch while real
+   indexer/topk governs attention. EarlySelectKV uses proxy queries from earlier hidden states to
+   precompute selections early (training-free, +12.4% in their TRT-LLM offloaded routing). Fit:
+   `k_qsa_kv_cache_prefetch_iq`/`stage_kv_layer`; idx_q already computed; issue predicted-page
+   copies on stream_copy during scoring, exact prefetch still runs after topk. Est. 0-3% >16K
+   where pool misses occur; placement-only exact; effort M; risk wasted DMA + WDDM pinned budget.
+2. **Wave-quantized split sizing — omlx PR #4496** — key-split rule sizes splits so blocks-per-wave
+   fill 46 SMs under 4096-key cap instead of landing just past core multiple; 7-21% on their
+   verify attention. Fit: fixed n_splits=16 launches 256 blocks at B=8; choose splits from
+   position-bucket (valid_len) formula only, never B-dependent (B=1 vs B=8 FP regrouping breaks
+   Gate A) targeting total blocks ~ k*46*occupancy. Est. 0-3% decode attention; effort S-M;
+   requires full Gate A + long parity re-proof.
+Monitor/rejected: JetFire ATC'26 (approx hybrid-memory attention), Mosaic budgeting, UNIQUE
+(EMNLP'26), ReSA (ACL Findings'26), Seer PQ-cluster retrieval, S4R subspace KV, SamKV AAAI'26,
+A3 KV fusion; trained drafters SD2 AAAI'26 (2511.09844), SpecFormer, HCSpec, DART, SPEED, LongSpec,
+NOSA, D3D (2611.06425), PTD/Goose/ASPIRE/Bi-SSD, Talon, DIAA; Chorus AMX, eLLM EuroSys'26
+(doi:10.1145/3767295.3803570), HyperInfer IEEE TC Dec'26, CoPI PIM (2612.23679), DroidSpeak NSDI'26,
+Libra/Symphony/RMC/WLM/Prism/CacheSched/KVLite/Octopus/MoE-Lego/ELDR/ATP, HiLLM/HyPIM/NOVA/
+Gossamer/EdgeXpert (MICRO'26), MoE-Balance DAC'26, M-LoRA IJCAI'26; MLX/Metal PRs (n/a sm_86:
+SGLang MLX #32451, MLX #5155/#4734, mlx-lm #2027/#2112 row-loaded-once ≈ paired-token idea,
+SpecMoE).
+
+### 12.3 Systems / serving (V4.1 Flash Free)
+1. **In-graph MoE cache — llama.cpp PR #33963/#34267 (merged 9 & 16 Dec 2026)** — device-side
+   cache assign/fill + host-call CPU-share operators inside CUDA graph, removing per-layer host
+   sync/readback; reports +13.4-26.1% decode at 2-12 GiB caches on Windows RTX 5090 and Qwen4-35B-A3B
+   RTX 5060 Ti field test. Fit: `maybe_adapt_vram_cache`, async hit path, decode call, poll_wait.
+   Est. +10-20% decode if WDDM syncs dominate; shared-CPU share only +~4% over host lookup, share=0
+   faster in their test. Effort high; **NOT default-safe**: open issue #34508 (12 Dec 2026) reports
+   corrupted Qwen4-35B-A3B+Dflash/MTP output with `LLAMA_MOE_CACHE_IN_GRAPH=1` (KLD 0.0231; 94.56%
+   top-1) -> must prove operator/fusion equivalence + Gate A + KLD before use.
+2. **ClassLRU eviction — llama.cpp PR #31233 (merged 6 Nov 2026)** — 8-class decaying CRF/LRFU
+   hybrid cache policy; +6-7% decode, -8% expert uploads vs SLRU; Belady hit 93.8% vs 86.5%. Fit:
+   victim/EMA logic in `maybe_adapt_vram_cache`; host-only residency policy; est. 0-4% decode +
+   small upload reduction on 8GB RTX 3070; effort low/risk low; exact parity expected. Validate
+   A/B n8/n1024 with `QWEN4_ADAPT_*`, hit rate/step, Gate A.
+3. **SplitVerify — arXiv:2611.39543 (29 Nov 2026, Microsoft)** — partitions each layer's
+   speculative-verification attention between CPU and GPU over host-offloaded KV; CPU reads host
+   KV 6-12x faster than PCIe; cost model selects split; "exact" means full attention not necessarily
+   bit-identical FP; paper up to 2.5x over SpecStream at 128K. Fit: host KV staging and QSA
+   verification attention; CPU pool contends with cold-MoE. Est. 0 short ctx, useful >16K; effort
+   high/risk high; partial-softmax/FP reorder -> Gate A may fail.
+4. **TreeWY — arXiv:2608.20961 (21 Aug 2026)** — snapshot-free GDN tree verification via
+   tree-structured WY transform of gated delta rule; one triangular solve evaluates draft nodes,
+   commit reconstructs accepted state, pseudo-value matrix replaces per-node recurrent states.
+   Fit: `k_gdn_recurrence_iq` TREE_MODE branch snapshots `s_branch_S[3][16][128]` (L3672) +
+   save/restore; covers 30 GDN layers. Est. 0-3% current decode, possible smem relief/wider trees;
+   effort high/medium; FP-reorder parity risk; validate Gate A tree vs nospec temp=0.
+5. **WriteScope/InplaceKVCache — arXiv:2609.14507 (13 Sep 2026)** — physically partitioned
+   4-region KV format fixes CPU/GPU residency at write time, splits along sequence, runs CPU
+   attention in place over its share, selects CPU share via roofline + online feedback
+   (1.5-2.5x A100, 1.4-1.7x V100 >=8K). Fit host INT4 KV/page cache + CPU pool; conflicts with
+   staged-copy model; long-context only; effort high/risk high (CPU contention, partial-softmax).
+6. **DoMoE — IJCAI 2026 (DOI 10.24963/ijcai.2026/657)** — offline domain-specific expert routing
+   tables from historical tokens + online embedding similarity; prefetches likely experts before
+   layers with on-demand fallback; 1.32x avg throughput, 1.22x hit ratio. Fit `pf_pred_exp` and
+   cache demand; est. 0-5% decode if prefetch accuracy improves; routing unchanged -> exact parity;
+   effort medium.
+7. **How Predictable Is Expert Routing in MoE Models? — arXiv:2612.13265 (8 Dec 2026)** — 18 MoE
+   models: ~90% next-token expert activation predictable, falling to ~17% after 64 steps; trained
+   predictor recovers half next-step gain; modeled 12-14% decode savings for single-user slow-link
+   caching. Analysis/prefetch horizon: favor short-horizon prefetch; exact parity; low effort.
+Monitor/not default-safe: Ostinato 2611.11533 (static cross-layer pool), DALI 2602.03495, Mira
+2609.38090 (trained/lossy), HybridGen 2604.18529 (CXL), XM-Sparse 2611.22280, KVDrive 2605.18071
+(SSD), UniCache SIGMETRICS'26 (prefix eviction), Saguaro 2603.03251, SSV 2605.19893, CommitMoE
+(AAAI'26 changes routing), PSR 2610.34721, Speculating Experts 2603.19289, MoEWeaver 2612.13719,
+llama.cpp #34172.
