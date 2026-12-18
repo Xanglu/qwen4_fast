@@ -1096,3 +1096,14 @@ SpecMD/ClassLRU eviction, dense GEMV tier0, etc.).
 - Validated: edge parity 6 lengths x16 0-diff, long parity 3072/3072 ALL_1TO1 True,
   `fix68.log` (desktop-loaded PP 5381.8/5138.4/5370.2/5155.2; decode n8 215.9/252.1 @26K,
   269.3/298.3 @55K). Committed with ledgers (`exp027`, SUMMARY Wave 13).
+
+
+### 16.1 Post-fix68 notes (2026-12-17)
+- GPU/CPU cold split sweep (`QWEN4_GPU_COLD_PCT`, 26K suffix, profile-decode): pct=50 best
+  balanced (suffix verify_sync 27.28-27.69 ms, fill 31.2 ms); 60 ~27.58 ms suffix but fill
+  worse 32.67 ms; 40 ~29.9 ms suffix; 35 ~30.1 ms suffix. Keep default 50.
+- Dense s8tc GEMV `#pragma unroll 2` experiment (k_s8tc_packed_64r/16r_sk4/16r_sk8) compiled
+  STACK:0 but showed no measured gain in pair benchmark (decode 205.1/255.3 @26K, 263.8/296.4
+  @55K vs fix68 215.9/252.1, 269.3/298.3 under desktop contention); reverted to keep HEAD clean.
+- HEAD after this batch: d67a080 (pending batch) + 6b2b2e4 (two-chunk staging). Server ready to
+  restart via launcher with KV pool 2048.
