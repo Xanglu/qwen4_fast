@@ -3304,6 +3304,17 @@ struct Qwen4IQEngine {
         }
         if (cold_cands.empty()) return;
         if (max_swaps <= 0) return;
+        // Hit-rate-aware swap throttling: once the decode hot set is already
+        // hitting well, aggressive per-step promotion competes with cold-expert
+        // staging on PCIe for little hit-rate gain.
+        static const bool hit_throttle_on = []() {
+            const char* e = std::getenv("QWEN4_ADAPT_HIT_THROTTLE");
+            return !(e && e[0] == '0');
+        }();
+        if (hit_throttle_on && !from_prefill && tot_lookups > 0) {
+            const float hit_frac = (float)vram_hits / (float)tot_lookups;
+            if (hit_frac >= 0.75f) max_swaps = std::min(max_swaps, 32);
+        }
         int top_c = std::min((int)cold_cands.size(), max_swaps * 2);
         std::partial_sort(cold_cands.begin(), cold_cands.begin() + top_c, cold_cands.end(),
             [](const auto& a, const auto& b){ return a.first > b.first; });

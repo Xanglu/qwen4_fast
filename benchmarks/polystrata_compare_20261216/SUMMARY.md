@@ -672,3 +672,18 @@ STACK:0 on modified kernels. Receipts: `fix67.log`, `parity_edge_fix67.log`,
   (`parity_long_fix68.log`), exact IDs unchanged. `fix68.log` decode n8 215.9/252.1 @26K and
   269.3/298.3 @55K (desktop loaded; PP contention-limited 5382/5138/5370/5155). Receipts:
   `fix68.log`, `parity_edge_fix68.log`, `parity_long_fix68.log`; `experiments.tsv` exp027.
+
+
+## Wave 14: Hit-rate-aware adaptive VRAM swap throttling (2026-12-18)
+
+- In `maybe_adapt_vram_cache`, after the per-step decode hit tally, if
+  `vram_hits / tot_lookups >= 0.75`, cap `max_swaps` at 32 (env `QWEN4_ADAPT_HIT_THROTTLE=0`
+  disables). Cache warmup (hit < 75%, e.g. fill prompt 47-74%) keeps 192/64 swap rates; stable
+  suffix decode (hit 77-86%) stops wasting PCIe bandwidth on 192-expert churn.
+- n=128 @26K A/B: baseline fill/suffix 292.9/351.6 tok/s vs throttle 297.3/379.3 and
+  296.1/374.6 tok/s.
+- `fix72` (max-new8 pair): PP 5566.7 / 5310.3 / 5544.0 / 5325.7; decode **218.3 / 263.0 @26K**,
+  **277.8 / 311.1 @55K**; long parity n=1024 **407.7 / 407.4 / 398.8 tok/s** (desktop loaded).
+- Validation: edge parity 0-diff (`parity_edge_fix72.log`), long parity 3072/3072 `ALL_1TO1: True`
+  (`parity_long_fix72.log`), exact IDs unchanged. Receipts: `fix72.log`, `parity_edge_fix72.log`,
+  `parity_long_fix72.log`; `experiments.tsv` exp028.

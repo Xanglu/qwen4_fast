@@ -1107,3 +1107,16 @@ SpecMD/ClassLRU eviction, dense GEMV tier0, etc.).
   @55K vs fix68 215.9/252.1, 269.3/298.3 under desktop contention); reverted to keep HEAD clean.
 - HEAD after this batch: d67a080 (pending batch) + 6b2b2e4 (two-chunk staging). Server ready to
   restart via launcher with KV pool 2048.
+
+
+## 17. Hit-rate-aware adapt swap throttling committed (fix72, 2026-12-18)
+
+- Diagnosed from QWEN4_LOG_CACHE run (n=128): decode adapt swaps=192 every step even at 77-86%
+  hit rate, competing with cold-expert staging PCIe (fill hit 47->86%, suffix 84% start).
+- Added hit-rate-aware cap in maybe_adapt_vram_cache: if !from_prefill && vram_hits/tot_lookups
+  >= 0.75, max_swaps=min(max_swaps,32); env QWEN4_ADAPT_HIT_THROTTLE=0 disables.
+- A/B n=128 @26K: baseline 292.9/351.6 fill/suffix vs 297.3/379.3, 296.1/374.6 with throttle.
+- fix72: decode n8 218.3/263.0 @26K and 277.8/311.1 @55K; long parity n1024 407.7/407.4/398.8;
+  PP 5566.7/5310.3/5544.0/5325.7 (desktop loaded). Gate A edge+long parity PASS, IDs exact.
+- Rejected experiments this session: dense GEMV #pragma unroll 2 (no gain), parallel topk
+  (extra launches offset savings at 6.5K-13.7K groups; exact IDs but neutral/mixed -> reverted).
