@@ -539,3 +539,82 @@ altering outputs (CECAR 2611.20119, RIVET 2612.01990, Bevy 2611.04794, ValuSpec 
 AdaTree 2611.38572); new drafter architectures requiring training (LinearSpec 2612.02985,
 ReaDy 2610.20503, H-Spec 2609.24197, LongSpark 2609.37029, UBTree 2609.39972, DScale 2609.37532,
 Packed-SS 2610.33379).
+
+
+## 9. Third paper sweep (V4.1 Flash Free, 2026-12-17)
+
+New 2025-2026 findings beyond §3/§7/§8 (agent note: some suggested repo filenames were
+approximate; map concepts onto actual qwen4_fast_iq files below):
+
+1. **ECHO — OSDI 2026** (`usenix.org/conference/osdi26/presentation/liu-guangda`): lossless KV
+   cache offloading for native sparse attention. Graph-friendly cache manager does dynamic
+   sparse-KV eviction/recall inside GPU graphs; exploits numerical predictability of indexer
+   scores + sequential query processing for lossless intra-query prefetch (decode) and
+   inter-query prefetch (prefill); pipelined fused kernel overlaps KV recall with indexer
+   computation. Claims up to 2.1x generation throughput over SGLang/vLLM at long context.
+   Fit: our QSA indexer kernels + KV page cache/prefetch (`k_qsa_idx_score_s8tc`,
+   `k_qsa_kv_cache_prefetch_iq`, `prefix_cache.cuh`) — overlap host page fetch with score scan
+   instead of synchronous prefetch after topk; avoids host syncs. Est. +3-8% long-context when
+   page misses occur; ~0 short addresses already VRAM; effort M, risk medium (in-graph cache
+   state); placement/DMA only -> parity exact.
+2. **llama.cpp PR #33873 (`qwen4exp`) — bypass QSA lightning indexer when all pools fit
+   `top_k`** (Dec 6 2026): when `n_pool - 1 <= indexer_top_k / kpool`, top-k retains every
+   causal KV cell; PR builds direct causal mask and skips indexer Q projection/RMS/RoPE,
+   lightning-indexer scoring, top-k and scatter on all 10 QSA layers while preserving raw/pooled
+   key writes for exact transition past threshold. Reported lossless 64/64 token parity on
+   Qwen4-35B-A3B; Snapdragon X2 decode 24.34->30.69 tok/s (+26.1%), prefill 75.25->89.11
+   (+18.4%); RTX 5090 removes redundant QSA indexer launches. Fit: short-context QSA graph
+   dispatch in `engine_iq.cu`; verify whether our dense/verify path already bypasses indexer
+   for <=2048/4-token-group threshold (we use Top-2048 in 4-token groups); otherwise add
+   all-pools-fit causal-mask fast path. Est. +2-6% for <=2048-token agentic decode/prefill;
+   effort S/M, parity mathematically identical (validate Gate A at threshold crossing).
+3. **llama.cpp PR #33774 — zero-copy host-mapped sparse main KV offloading** (Dec 5 2026):
+   keeps QSA/indexer keys + recurrent/DeltaNet state in VRAM, places only large sparse-attn
+   main KV in per-layer zero-copy host-mapped pinned memory; single-token decode emits compact
+   `kv_rows` (<=2080 rows/layer) and does ONE coalesced PCIe gather into ~2 MiB VRAM scratch
+   before flash attention, avoiding 7.6x slowdown from GQA heads repeatedly reading zero-copy
+   mapped host memory over PCIe which bypasses GPU L2 on Windows WDDM; enables 256K-512K
+   contexts on 8-16 GiB GPUs with full CUDA-Graph decode. Fit: our KV int4 host offload,
+   `stage_kv_layer`/`ensure_kv_stage`, QSA sparse fetch buffers; coalesced per-layer gather to
+   small VRAM scratch is essentially our KV page cache/prefetch design (or bulk gather for large
+   topk on prefill). Est. +2-6% long-context if current gather scattered/WDDM-hostile; effort M,
+   parity exact.
+4. **HiDraft — arXiv:2612.14420 (Dec 9 2026)**: long-context speculative decoding with
+   hierarchical drafter KV; training-free lossless; sliding-window drafter gets distant context
+   via pages selected by target attention; hierarchical drafter KV keeps unselected pages in
+   host DRAM and fetches selected pages while verification runs. Claims up to 2.6x faster than
+   sliding window across 11 drafter-target pairs, raises DFlash2 mean speedup 2.82x->4.04x,
+   DSpark +45% at 256K. Fit: our DFlash2 uses `DF_SLIDING_WIN=2048`; SuffixHint only cures
+   suffix blindness; extend drafter attention (`kernels_iq_sm86.cuh` around `k_dflash_*`,
+   drafter KV buffers in `engine_iq.cu`) to consume target-selected distant QSA pages with
+   hierarchical host staging. Est. +2-7% long-context decode (8K-1M), ~0 at 1K; effort L, parity
+   draft-only exact.
+5. **llama.cpp PR #34310 — CUDA pipeline quantized MoE MMQ** (Dec 10 2026): two-stage `cp.async`
+   pipeline overlaps weight/activation loads with matrix multiplies; expert-order tile
+   scheduling reuses expert weights in L2; supports Q4_K/Q5_K/IQ4_XS `MUL_MAT_ID` incl fused
+   gate/up SwiGLU; selects wider tiles from mean tokens/expert. Fit formats differ (we have
+   IQ1/IQ2/IQ3) but load pipelining/expert-order tiling/fused gate+up maps to
+   `kernels_moe_stile.cuh`/`kernels_moe_api.hpp`; port only load pipelining/tiling preserving dot
+   accumulation order. Est. +2-6% MoE-bound decode/prefill if load latency exposed; effort M/L,
+   risk register pressure/STACK, parity requires Gate A 0-diff.
+6. **Efficient, VRAM-Constrained xLM Inference on Clients — MLSys 2026 Industry Track**
+   (arXiv:2604.26334): lossless pipelined sharding (sub-layer CPU-GPU sharding, CPU offload,
+   pipelined copy-compute, prioritized tensor placement, benchmark-profile-guided schedules;
+   contention-aware profiling notes PCIe and CPU compete for memory-controller bandwidth;
+   token-tier scheduler shifts work by token count). Claims up to 6.7x TTFT / 30x TPS vs
+   aggressive baselines. Fit: scheduling ideas for `maybe_adapt_vram_cache`, prefill staging,
+   CPU pool; token-tier policy (prefill compute-bound -> GPU; decode traffic-bound -> hybrid).
+   Est. +1-4%, mainly TTFT; effort L/XL, parity placement-only exact.
+
+Monitor-only / not applicable: OSDI'26 Strata (batch scheduler), DirectKV (NVLink-C2C), Kairox
+(neuron-level GPU-CPU balancing), GraCE (PyTorch graph compiler); Dec 2026 arXiv XPool
+2612.05921 (multi-tier sparse-KV PD pool), HeadStart 2612.06227 (trained probe/XL), BudgetSpec
+2612.17739 (graph-aware verify budget cost model, minor), DSpruce 2612.25909 / DSparse
+2612.19852 / PivotDraft 2612.18073 / DFusion 2612.23699 (new drafter heads/training), LIGER
+2612.17562 (low-bit indexer ~98% recall -> approximate), ExpertFetch 2612.27039 (simulated
+hardware), SpillKV 2612.24831 (RL-trained memory), PD Next 2612.26609 (disaggregated cluster),
+Downshift 2612.18060 / PRO-KV 2612.19709 (precision/quant changes), 2612.17856 (H100 Qwen4
+measurement reference only). llama.cpp extras: #34174 QSA KV mapped-file extension (disk
+page-cache for 256K+, CPU get_rows/layer), #33019 gate/up MMVQ split (format-dependent; test
+our IQ quants first), #35016/#35018 (in-graph CPU-share path slower than host lookup; stall
+fixed by yield -> caution for in-graph expert-cache host calls).
