@@ -1335,7 +1335,7 @@ struct HybridCpuMoEPool {
         for (size_t o = 0; o < bytes; o += 64) _mm_prefetch(c + o, _MM_HINT_T0);
     }
 #if defined(__GNUC__) || defined(__clang__)
-    __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma")))
+    __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx512vbmi,avx2,fma")))
 #endif
     void stile_rows16_avx512(
         uint32_t gtype, const uint8_t* base, int st0, int kbx_beg, int kbx_end,
