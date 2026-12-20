@@ -48,7 +48,9 @@ if ! command -v nvcc >/dev/null 2>&1; then
   false
 fi
 python3 -c 'import numpy' >/dev/null 2>&1 || python3 -m pip install --no-cache-dir numpy
-python3 -c 'import tokenizers, jinja2' >/dev/null 2>&1 || python3 -m pip install --no-cache-dir tokenizers jinja2
+if ! python3 -c 'import tokenizers, jinja2; assert hasattr(tokenizers.Tokenizer, "token_to_id")' >/dev/null 2>&1; then
+  python3 -m pip install --no-cache-dir 'tokenizers<1' jinja2
+fi
 
 if [ ! -d "$REPO/.git" ]; then
   say "cloning $REPO_URL ($REPO_REF)"
