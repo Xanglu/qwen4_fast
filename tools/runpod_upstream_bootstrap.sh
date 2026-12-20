@@ -82,4 +82,5 @@ python3 tools/serve.py \
   --host 0.0.0.0 --port 8080 \
   --models-dir "$MODELS" \
   --track ud_iq4_xs \
+  --max-seq 262144 --kv int4 \
   --api-key "$QWEN4_API_KEY"
