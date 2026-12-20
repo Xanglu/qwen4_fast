@@ -12,7 +12,7 @@ UPSTREAM_TAG="v0.4.1"
 RELEASE_URL="https://github.com/chenwainuo/qwen4_fast/releases/download/v0.4.1/qwen4_fast-linux-x86_64.tar.gz"
 RELEASE_SHA="6edbe2825a135fcc62895f2e76011927bc668a300cb62dd3a8638415e9aa1637"
 HF_W="https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast/resolve/main"
-HF_ABL="https://huggingface.co/onemunanoyo/Qwen4-35B-A3B-GSQ-RCO-Abliterated-GGUF/resolve/main"
+HF_ABL="https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/main"
 mkdir -p "$ROOT" "$MODELS" "$SRC"
 exec > >(tee -a "$ROOT/bootstrap.log") 2>&1
 
@@ -123,15 +123,20 @@ fetch "$HF_W/tokenizer-compat/merges.txt" "$MODELS/tokenizer-compat/merges.txt" 
 fetch "$HF_W/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" "$MODELS/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" 11520258240
 fetch "$HF_W/iq3_xxs/dflash2_q4.q4iq" "$MODELS/iq3_xxs/dflash2_q4.q4iq" 421546496
 
-ABL_Q4="$SRC/Qwen4-35B-A3B-GSQ-RCO-Abliterated-Q4_K_S-00001-of-00002.gguf"
+ABL_Q4="$SRC/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf"
 Q4IQ="$MODELS/ud_iq4_xs/qwen4_ud_iq4xs.q4iq"
-if [ ! -s "$Q4IQ" ]; then
-  say "downloading GSQ-RCO abliterated Q4_K_S GGUF"
-  fetch "$HF_ABL/Qwen4-35B-A3B-GSQ-RCO-Abliterated-Q4_K_S-00001-of-00002.gguf" "$ABL_Q4" 20924383520
-  say "packing abliterated Q4_K_S -> q4iq"
+if [ ! -s "$Q4IQ" ] || [ "$(stat -c%s "$Q4IQ")" -lt 18000000000 ]; then
+  rm -f "$Q4IQ"
+  say "downloading abliterated UD-IQ4_XS GGUF"
+  fetch "$HF_ABL/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf" "$ABL_Q4" 20516282464
+  say "packing abliterated UD-IQ4_XS -> q4iq"
   mkdir -p "$MODELS/ud_iq4_xs"
   python3 tools/pack_gguf_iq.py --gguf "$ABL_Q4" --out "$Q4IQ"
   rm -f "$ABL_Q4"
+  if [ "$(stat -c%s "$Q4IQ")" -lt 18000000000 ]; then
+    say "packed q4iq unexpectedly small"
+    false
+  fi
 fi
 
 for f in "$Q4IQ" \
@@ -146,7 +151,7 @@ done
 say "weights verified: $(du -sh "$MODELS" | cut -f1)"
 
 export PYTHONUNBUFFERED=1
-say "starting upstream qwen4_fast server (abliterated Q4_K_S) on 0.0.0.0:8080"
+say "starting upstream qwen4_fast server (abliterated UD-IQ4_XS) on 0.0.0.0:8080"
 python3 tools/serve.py \
   --host 0.0.0.0 --port 8080 \
   --models-dir "$MODELS" \
