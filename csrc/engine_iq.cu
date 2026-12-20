@@ -127,6 +127,16 @@ struct WinMmapUVA {
 #include <unistd.h>
 #endif
 
+static inline void q4_cpu_pause() {
+#if defined(_MSC_VER)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
 #include "model_format_iq.hpp"
 #include "ple_table_iq.hpp"
 #include "kernels_iq_sm86.cuh"
@@ -2956,6 +2966,7 @@ struct Qwen4IQEngine {
                 if (pbytes)
                     fprintf(stderr, "[qwen4_fast_iq] PLE table preloaded into OS RAM cache: %.2f GiB in %.2fs (wall %.2fs)\n",
                             (double)pbytes / 1073741824.0, psec, now_sec() - pt0);
+#ifdef _WIN32
                 static const bool ple_prefault_on = []() {
                     const char* e = std::getenv("QWEN4_PLE_PREFAULT");
                     return e && e[0] == '1';
@@ -2970,6 +2981,7 @@ struct Qwen4IQEngine {
                         fprintf(stderr, "[qwen4_fast_iq] WARN: PLE prefault skipped: %s\n", ferr.c_str());
                     }
                 }
+#endif
             } else {
                 fprintf(stderr, "[qwen4_fast_iq] WARN: PLE preload skipped: %s\n", perr.c_str());
             }
@@ -4711,7 +4723,7 @@ struct Qwen4IQEngine {
                         launch_group(0);
                         pf_mark("moe_g0");
                         CUDA_CHECK(cudaEventRecord(ev_pf_Adone, stream));
-                        while (*(volatile uint32_t*)h_pf_class_flag != cls_seq) { YieldProcessor(); }
+                        while (*(volatile uint32_t*)h_pf_class_flag != cls_seq) { q4_cpu_pause(); }
                         std::atomic_thread_fence(std::memory_order_acquire);
                         const int n_miss = h_pf_miss_cnt_pin[0];
                         const int n_ovf  = h_pf_ovf_cnt_pin[0];
@@ -4752,7 +4764,7 @@ struct Qwen4IQEngine {
                         }
                     } else {
                     const double _prep_t0 = prof_prefill ? now_sec() : 0.0;
-                    while (*(volatile uint32_t*)h_pf_prep_flag != pf_group_seq) { YieldProcessor(); }
+                    while (*(volatile uint32_t*)h_pf_prep_flag != pf_group_seq) { q4_cpu_pause(); }
                     std::atomic_thread_fence(std::memory_order_acquire);
                     if (cpu_share_enabled) {
                         const size_t n_sort = (size_t)B * 8;
@@ -4927,7 +4939,7 @@ struct Qwen4IQEngine {
                         next_ntiles = stage_cold_batch(0, 0, std::min(PF_STAGE_CAP, n_cold_act));
                     }
                     if (prof_prefill) pf_prep_stage_ms += (now_sec() - _prep_t2) * 1000.0;
-                    while (*(volatile uint32_t*)h_pf_hot_flag != pf_hot_expected) { YieldProcessor(); }
+                    while (*(volatile uint32_t*)h_pf_hot_flag != pf_hot_expected) { q4_cpu_pause(); }
                     std::atomic_thread_fence(std::memory_order_acquire);
                     pf_mark("moe_prep_wait");
                     const int n_hot_tiles = h_pf_hot_cnt[0];
@@ -6096,7 +6108,7 @@ struct Qwen4IQEngine {
         const bool host_poll_on = host_poll_enabled && host_poll_env;
         auto poll_read = [](volatile uint32_t* fp) -> uint32_t { return *(const volatile uint32_t*)fp; };
         auto poll_wait = [](volatile uint32_t* fp, uint32_t old) {
-            while (*(const volatile uint32_t*)fp == old) { YieldProcessor(); }
+            while (*(const volatile uint32_t*)fp == old) { q4_cpu_pause(); }
             std::atomic_thread_fence(std::memory_order_acquire);
         };
         int steps = 0, total_acc = 0;
