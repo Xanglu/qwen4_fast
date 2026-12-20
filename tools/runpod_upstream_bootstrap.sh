@@ -78,10 +78,8 @@ say "weights verified"
 
 export PYTHONUNBUFFERED=1
 say "starting upstream qwen4_fast server on 0.0.0.0:8080"
-exec python3 tools/serve.py \
+python3 tools/serve.py \
   --host 0.0.0.0 --port 8080 \
   --models-dir "$MODELS" \
   --track ud_iq4_xs \
-  --api-key "$QWEN4_API_KEY" \
-  --prefix-cache-slots 8 --vram-reserve-mb 768 \
-  --ple-io direct --tree-stop-p 0
+  --api-key "$QWEN4_API_KEY"
