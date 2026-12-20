@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Runpod A5000 bootstrap for upstream chenwainuo/qwen4_fast (v0.4.1, sm_86).
-# Uses the prebuilt Linux release binary and the upstream UD-IQ4_XS weights.
+# Runpod A5000 bootstrap for upstream chenwainuo/qwen4_fast (v0.4.1, sm_86)
+# using the GSQ-RCO abliterated Q4_K_S trunk packed into the upstream ud_iq4_xs slot.
 set -Eeuo pipefail
 
 ROOT="/workspace"
 REPO="$ROOT/qwen4_fast"
 MODELS="$ROOT/models"
+SRC="$ROOT/src"
 UPSTREAM_URL="https://github.com/chenwainuo/qwen4_fast.git"
 UPSTREAM_TAG="v0.4.1"
 RELEASE_URL="https://github.com/chenwainuo/qwen4_fast/releases/download/v0.4.1/qwen4_fast-linux-x86_64.tar.gz"
 RELEASE_SHA="6edbe2825a135fcc62895f2e76011927bc668a300cb62dd3a8638415e9aa1637"
-mkdir -p "$ROOT" "$MODELS"
+HF_W="https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast/resolve/main"
+HF_ABL="https://huggingface.co/onemunanoyo/Qwen4-35B-A3B-GSQ-RCO-Abliterated-GGUF/resolve/main"
+mkdir -p "$ROOT" "$MODELS" "$SRC"
 exec > >(tee -a "$ROOT/bootstrap.log") 2>&1
 
 say() { printf '[bootstrap-upstream] %s\n' "$*" >&2; }
@@ -62,10 +65,76 @@ if [ ! -x ./qwen4_fast_iq ]; then
 fi
 say "engine binary: $(ls -l ./qwen4_fast_iq | awk '{print $5, $9}')"
 
-say "downloading upstream UD-IQ4_XS weights"
-python3 tools/download_weights.py --track ud_iq4_xs --models-dir "$MODELS" --workers 8
+fetch() {
+  local url="$1" out="$2" size="$3"
+  python3 - "$url" "$out" "$size" <<'PY'
+import os, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+url, out, size = sys.argv[1], sys.argv[2], int(sys.argv[3])
+if os.path.exists(out) and os.path.getsize(out) == size:
+    print(f"cached {out}", flush=True)
+    raise SystemExit(0)
+os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+tmp = out + ".part"
+with open(tmp, "wb") as f:
+    f.truncate(size)
+seg = 32 << 20
+nseg = (size + seg - 1) // seg
 
-for f in "$MODELS/ud_iq4_xs/qwen4_ud_iq4xs.q4iq" \
+def work(i):
+    start = i * seg
+    end = min(size, (i + 1) * seg) - 1
+    want = end - start + 1
+    last = None
+    for attempt in range(6):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0",
+                "Range": f"bytes={start}-{end}",
+            })
+            data = urllib.request.urlopen(req, timeout=120).read()
+            if len(data) != want:
+                raise IOError(f"short read {len(data)} != {want}")
+            with open(tmp, "r+b") as f:
+                f.seek(start)
+                f.write(data)
+            return want
+        except Exception as e:
+            last = e
+            time.sleep(2 + attempt)
+    raise RuntimeError(f"range {start}-{end} failed: {last}")
+
+t0 = time.time()
+with ThreadPoolExecutor(max_workers=8) as ex:
+    done = 0
+    for n in ex.map(work, range(nseg)):
+        done += n
+os.replace(tmp, out)
+print(f"downloaded {out}: {done/1048576:.1f} MiB in {time.time()-t0:.1f}s", flush=True)
+PY
+}
+
+say "downloading tokenizer / PLE / drafter"
+fetch "$HF_W/tokenizer-compat/tokenizer.json" "$MODELS/tokenizer-compat/tokenizer.json" 13305274
+fetch "$HF_W/tokenizer-compat/tokenizer_config.json" "$MODELS/tokenizer-compat/tokenizer_config.json" 8645
+fetch "$HF_W/tokenizer-compat/chat_template.jinja" "$MODELS/tokenizer-compat/chat_template.jinja" 11897
+fetch "$HF_W/tokenizer-compat/vocab.json" "$MODELS/tokenizer-compat/vocab.json" 6970804
+fetch "$HF_W/tokenizer-compat/merges.txt" "$MODELS/tokenizer-compat/merges.txt" 3600846
+fetch "$HF_W/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" "$MODELS/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" 11520258240
+fetch "$HF_W/iq3_xxs/dflash2_q4.q4iq" "$MODELS/iq3_xxs/dflash2_q4.q4iq" 421546496
+
+ABL_Q4="$SRC/Qwen4-35B-A3B-GSQ-RCO-Abliterated-Q4_K_S-00001-of-00002.gguf"
+Q4IQ="$MODELS/ud_iq4_xs/qwen4_ud_iq4xs.q4iq"
+if [ ! -s "$Q4IQ" ]; then
+  say "downloading GSQ-RCO abliterated Q4_K_S GGUF"
+  fetch "$HF_ABL/Qwen4-35B-A3B-GSQ-RCO-Abliterated-Q4_K_S-00001-of-00002.gguf" "$ABL_Q4" 20924383520
+  say "packing abliterated Q4_K_S -> q4iq"
+  mkdir -p "$MODELS/ud_iq4_xs"
+  python3 tools/pack_gguf_iq.py --gguf "$ABL_Q4" --out "$Q4IQ"
+  rm -f "$ABL_Q4"
+fi
+
+for f in "$Q4IQ" \
          "$MODELS/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
          "$MODELS/iq3_xxs/dflash2_q4.q4iq" \
          "$MODELS/tokenizer-compat/tokenizer.json"; do
@@ -74,10 +143,10 @@ for f in "$MODELS/ud_iq4_xs/qwen4_ud_iq4xs.q4iq" \
     false
   fi
 done
-say "weights verified"
+say "weights verified: $(du -sh "$MODELS" | cut -f1)"
 
 export PYTHONUNBUFFERED=1
-say "starting upstream qwen4_fast server on 0.0.0.0:8080"
+say "starting upstream qwen4_fast server (abliterated Q4_K_S) on 0.0.0.0:8080"
 python3 tools/serve.py \
   --host 0.0.0.0 --port 8080 \
   --models-dir "$MODELS" \
